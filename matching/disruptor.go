@@ -10,9 +10,13 @@ import (
 // ErrDisruptorTimeout is returned when shutdown times out.
 var ErrDisruptorTimeout = errors.New("disruptor: shutdown timeout")
 
+// maxConsumerBatch 是 consumer 单次从 ring buffer drain 的最大事件数。
+const maxConsumerBatch = 1024
+
 // EventHandler is the interface for processing events from the RingBuffer.
+// events 按产生顺序排列，仅在 OnBatch 调用期间有效，实现方不得保留切片。
 type EventHandler[T any] interface {
-	OnEvent(event *T)
+	OnBatch(events []*T)
 }
 
 // RingBuffer is a lock-free MPSC (Multi-Producer Single-Consumer) ring buffer.
@@ -147,21 +151,30 @@ func (rb *RingBuffer[T]) Shutdown(ctx context.Context) error {
 }
 
 // consumerLoop is the main consumer loop.
+// It drains currently available events in batches and hands each batch to the handler.
 func (rb *RingBuffer[T]) consumerLoop() {
 	nextConsumerSeq := rb.consumerSequence.Load() + 1
+	batch := make([]*T, 0, maxConsumerBatch)
 
 	for {
-		// Get the maximum available sequence (producer's last claimed)
-		availableSeq := rb.producerSequence.Load()
-
 		if rb.isShutdown.Load() {
 			// Process remaining events during shutdown
-			rb.processRemainingEvents(nextConsumerSeq)
+			rb.processRemainingEvents(nextConsumerSeq, batch)
 			return
 		}
 
-		processed := false
-		for nextConsumerSeq <= availableSeq {
+		// Get the maximum available sequence (producer's last claimed)
+		availableSeq := rb.producerSequence.Load()
+
+		if nextConsumerSeq > availableSeq {
+			// No events available, yield CPU
+			runtime.Gosched()
+			continue
+		}
+
+		// Drain a batch of available events
+		batch = batch[:0]
+		for nextConsumerSeq <= availableSeq && len(batch) < cap(batch) {
 			index := nextConsumerSeq & rb.bufferMask
 
 			// Spin-wait for the slot to be published
@@ -169,37 +182,38 @@ func (rb *RingBuffer[T]) consumerLoop() {
 				runtime.Gosched()
 			}
 
-			rb.handler.OnEvent(&rb.buffer[index])
+			batch = append(batch, &rb.buffer[index])
 
 			// Update consumer sequence
 			rb.consumerSequence.Store(nextConsumerSeq)
 			nextConsumerSeq++
-			processed = true
 		}
 
-		if !processed {
-			// No events available, yield CPU
-			runtime.Gosched()
-		}
+		rb.handler.OnBatch(batch)
 	}
 }
 
 // processRemainingEvents processes any remaining events during shutdown.
-func (rb *RingBuffer[T]) processRemainingEvents(nextConsumerSeq int64) {
+func (rb *RingBuffer[T]) processRemainingEvents(nextConsumerSeq int64, batch []*T) {
 	availableSeq := rb.producerSequence.Load()
 
 	for nextConsumerSeq <= availableSeq {
-		index := nextConsumerSeq & rb.bufferMask
+		batch = batch[:0]
+		for nextConsumerSeq <= availableSeq && len(batch) < cap(batch) {
+			index := nextConsumerSeq & rb.bufferMask
 
-		// Spin-wait for the slot to be published
-		for atomic.LoadInt64(&rb.published[index]) != nextConsumerSeq {
-			runtime.Gosched()
+			// Spin-wait for the slot to be published
+			for atomic.LoadInt64(&rb.published[index]) != nextConsumerSeq {
+				runtime.Gosched()
+			}
+
+			batch = append(batch, &rb.buffer[index])
+
+			rb.consumerSequence.Store(nextConsumerSeq)
+			nextConsumerSeq++
 		}
 
-		rb.handler.OnEvent(&rb.buffer[index])
-
-		rb.consumerSequence.Store(nextConsumerSeq)
-		nextConsumerSeq++
+		rb.handler.OnBatch(batch)
 	}
 }
 

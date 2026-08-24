@@ -1,3 +1,5 @@
+//go:build bench
+
 package structure
 
 import (

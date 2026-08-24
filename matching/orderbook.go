@@ -82,9 +82,11 @@ type OrderBook struct {
 	state            protocol.OrderBookState
 
 	// WAL 持久化（单线程顺序处理）
-	walEngine    *persistence.WALEngine // WAL 引擎
-	walBatch     *persistence.WALBatch  // WAL 批量写入缓冲区
-	lastWalFlush time.Time              // 上次 WAL 刷盘时间
+	walEngine *persistence.WALEngine // WAL 引擎
+
+	// consumer 批处理复用缓冲（仅 consumer goroutine 使用）
+	pendingCommands []*protocol.Command     // 已校验待撮合的命令
+	pendingRecords  []persistence.WALRecord // 与 pendingCommands 一一对应的 WAL 记录
 
 	// SeqID 顺序控制（单线程保证严格递增）
 	nextSeqID uint64 // 下一个分配的 SeqID
@@ -136,8 +138,6 @@ func NewOrderBook(marketID string, publishTrader orderlog.PublishLog, opts ...Or
 // SetWALEngine 设置 WAL 引擎（必须在 Start 前调用）
 func (book *OrderBook) SetWALEngine(wal *persistence.WALEngine) {
 	book.walEngine = wal
-	book.walBatch = persistence.NewWALBatch()
-	book.lastWalFlush = time.Now()
 }
 
 // EnqueueCommand submits a command to the order book's ring buffer.
@@ -277,20 +277,39 @@ func (book *OrderBook) Start() error {
 	return nil
 }
 
-// OnEvent processes events from the RingBuffer.
-func (book *OrderBook) OnEvent(ev *common.InputEvent) {
-	if ev.Cmd != nil {
-		book.processCommand(ev.Cmd)
-		return
+// OnBatch processes a batch of events drained from the RingBuffer.
+// 连续的命令先攒成一批，经 WAL group commit 落盘后才按序撮合；
+// query 事件是 barrier：先落盘并执行已攒的命令，再处理查询，保证查询看到最新状态。
+func (book *OrderBook) OnBatch(events []*common.InputEvent) {
+	book.pendingCommands = book.pendingCommands[:0]
+	book.pendingRecords = book.pendingRecords[:0]
+
+	for _, ev := range events {
+		if ev.Cmd != nil {
+			if book.prepareCommand(ev.Cmd) {
+				data, _ := book.serializer.Marshal(ev.Cmd)
+				book.pendingCommands = append(book.pendingCommands, ev.Cmd)
+				book.pendingRecords = append(book.pendingRecords, persistence.WALRecord{
+					MarketID: book.marketID,
+					SeqID:    ev.Cmd.SeqID,
+					Data:     data,
+				})
+			}
+			continue
+		}
+
+		if ev.Query != nil {
+			book.flushPendingCommands()
+			book.processQuery(ev)
+		}
 	}
 
-	if ev.Query != nil {
-		book.processQuery(ev)
-		return
-	}
+	book.flushPendingCommands()
 }
 
-func (book *OrderBook) processCommand(cmd *protocol.Command) {
+// prepareCommand 分配并校验 SeqID。
+// 返回 false 表示该命令被丢弃（重复命令）或市场已暂停（SeqID 空洞）。
+func (book *OrderBook) prepareCommand(cmd *protocol.Command) bool {
 	// 单线程分配 SeqID（严格递增，保证顺序）
 	if cmd.SeqID == 0 {
 		cmd.SeqID = book.nextSeqID
@@ -314,49 +333,47 @@ func (book *OrderBook) processCommand(cmd *protocol.Command) {
 				"got", cmd.SeqID)
 			// 暂停市场，防止数据不一致
 			book.state = protocol.OrderBookStateSuspended
-			return
+			return false
 		}
 		// 重复命令，丢弃
 		common.Logger.Debug("duplicate command dropped",
 			"market", book.marketID,
 			"seqID", cmd.SeqID)
+		return false
+	}
+
+	book.nextSeqID = cmd.SeqID + 1
+	return true
+}
+
+// flushPendingCommands 将已攒的命令经 WAL 落盘后按序撮合。
+// WAL-before-matching：整批 durable 之后才开始执行，落盘失败则暂停市场、丢弃这批命令。
+func (book *OrderBook) flushPendingCommands() {
+	if len(book.pendingCommands) == 0 {
 		return
 	}
 
-	// 1. 写入 WAL（单线程批量写入）
+	// 1. 写入 WAL 并等待 group commit 落盘（阻塞到 durable）
 	if book.walEngine != nil {
-		data, _ := book.serializer.Marshal(cmd)
-		if err := book.walBatch.Append(book.marketID, cmd.SeqID, data); err != nil {
-			common.Logger.Error("WAL batch append failed, suspending market",
+		if err := book.walEngine.AppendBatch(book.pendingRecords); err != nil {
+			common.Logger.Error("WAL append failed, suspending market",
 				"market", book.marketID,
-				"seqID", cmd.SeqID,
 				"error", err)
 			book.state = protocol.OrderBookStateSuspended
+			book.pendingCommands = book.pendingCommands[:0]
+			book.pendingRecords = book.pendingRecords[:0]
 			return
-		}
-
-		// 2. 定期批量刷盘（每 5ms 或满 1000 条）
-		shouldFlush := time.Since(book.lastWalFlush) > 5*time.Millisecond ||
-			book.walBatch.Size() >= 1000
-
-		if shouldFlush {
-			if err := book.walBatch.Flush(book.walEngine); err != nil {
-				common.Logger.Error("WAL flush failed, suspending market",
-					"market", book.marketID,
-					"error", err)
-				book.state = protocol.OrderBookStateSuspended
-				return
-			}
-			book.lastWalFlush = time.Now()
 		}
 	}
 
-	// 3. 执行撮合（单线程，顺序保证）
-	book.executeCommand(cmd)
+	// 2. 执行撮合（单线程，顺序保证）
+	for _, cmd := range book.pendingCommands {
+		book.executeCommand(cmd)
+		book.lastCmdSeqID.Store(cmd.SeqID)
+	}
 
-	// 4. 更新 SeqID 状态
-	book.lastCmdSeqID.Store(cmd.SeqID)
-	book.nextSeqID = cmd.SeqID + 1
+	book.pendingCommands = book.pendingCommands[:0]
+	book.pendingRecords = book.pendingRecords[:0]
 }
 
 // executeCommand 执行实际的命令逻辑

@@ -1,3 +1,5 @@
+//go:build bench
+
 package matching
 
 import (
@@ -533,8 +535,10 @@ func BenchmarkWALWriteOnly(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		// 使用 Append 方法（同步等待 Group Commit）
-		if err := walEngine.Append("bench", uint64(i), data); err != nil {
+		// 使用 AppendBatch 方法（同步等待 Group Commit）
+		if err := walEngine.AppendBatch([]persistence.WALRecord{
+			{MarketID: "bench", SeqID: uint64(i), Data: data},
+		}); err != nil {
 			b.Fatalf("WAL append failed: %v", err)
 		}
 	}
@@ -572,8 +576,10 @@ func BenchmarkWALSyncWrite(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		// 使用 AppendAndFlush 方法（同步写入并立即 fsync）
-		err := walEngine.AppendAndFlush("bench", uint64(i), data)
+		// 单条 AppendBatch：衡量 group commit 下单条记录的落盘延迟
+		err := walEngine.AppendBatch([]persistence.WALRecord{
+			{MarketID: "bench", SeqID: uint64(i), Data: data},
+		})
 		if err != nil {
 			b.Fatalf("WAL sync write failed: %v", err)
 		}
@@ -641,7 +647,9 @@ func BenchmarkEngineRecovery(b *testing.B) {
 
 			// 写入 WAL（模拟 EnqueueCommand 前写入）
 			cmdData, _ := serializer.Marshal(protocolCmd)
-			if err := walEngine.AppendAndFlush(marketID, uint64(i+1), cmdData); err != nil {
+			if err := walEngine.AppendBatch([]persistence.WALRecord{
+				{MarketID: marketID, SeqID: uint64(i + 1), Data: cmdData},
+			}); err != nil {
 				b.Fatalf("failed to append to WAL: %v", err)
 			}
 		}

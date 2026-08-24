@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	// defaultBatchSize 批量刷盘的阈值
-	defaultBatchSize = 1000
+	// MaxBatchSize committer 单次刷盘最多合并的记录数
+	MaxBatchSize = 1000
+	// MaxFlushDelay 攒批等待上限：批次首条任务到达后，最多再等多久就刷盘
+	MaxFlushDelay = time.Millisecond
 	// defaultChanBuffer channel 缓冲区大小（支持高并发）
 	defaultChanBuffer = 100000
 )
@@ -88,6 +90,20 @@ func (s *WALFlushStats) String() string {
 	)
 }
 
+// WALRecord 一条 WAL 记录。序列化由调用方完成，WAL 层不关心内容。
+type WALRecord struct {
+	MarketID string
+	SeqID    uint64
+	Data     []byte
+}
+
+// WriteTask 一次 AppendBatch 提交对应一个 task（批次粒度）。
+type WriteTask struct {
+	Records []WALRecord
+	Done    chan<- error
+	isFlush bool // 是否为 flush 任务（不写入数据，只触发刷盘）
+}
+
 type WALEngine struct {
 	db *grocksdb.DB
 	wo *grocksdb.WriteOptions
@@ -99,18 +115,6 @@ type WALEngine struct {
 
 	// 刷盘统计
 	FlushStats *WALFlushStats
-}
-
-// WALCallback WAL 刷盘完成后的回调函数
-type WALCallback func(seqID uint64, err error)
-
-type WriteTask struct {
-	Key      []byte // 复合 key：walKey(marketID, seqID)
-	SeqID    uint64 // 用于回调通知
-	Data     []byte
-	Done     chan<- error
-	Callback WALCallback // 异步回调函数
-	isFlush  bool        // 是否为 flush 任务（不写入数据，只触发刷盘）
 }
 
 func NewWALEngine(dbPath string) (*WALEngine, error) {
@@ -167,63 +171,70 @@ func (e *WALEngine) startGroupCommitter() {
 		batch := grocksdb.NewWriteBatch()
 		defer batch.Destroy()
 
-		// 5ms 强制刷盘
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
+		pendingTasks := make([]*WriteTask, 0, 64)
+		pendingRecords := 0
 
-		pendingTasks := make([]*WriteTask, 0, defaultBatchSize)
-
+		// flush 落盘当前批次，并通知所有等待的调用方
 		flush := func() {
-			if len(batch.Data()) == 0 {
+			if pendingRecords == 0 {
 				return
 			}
 
 			start := time.Now()
-			// 达到批量阈值，写入数据
 			err := e.db.Write(e.wo, batch)
 			if err == nil {
-				err = e.db.FlushWAL(true) // 复用 err，记录实际错误
+				err = e.db.FlushWAL(true)
 			}
-			duration := time.Since(start)
 
 			// 记录刷盘耗时统计
-			e.FlushStats.RecordFlush(duration, len(pendingTasks))
+			e.FlushStats.RecordFlush(time.Since(start), pendingRecords)
 
 			for _, task := range pendingTasks {
-				// 异步回调优先（如果设置了 Callback）
-				if task.Callback != nil {
-					go task.Callback(task.SeqID, err)
-				}
-				// 同步通知（兼容旧的 Append 接口）
 				select {
 				case task.Done <- err:
 					// 成功通知
 				default:
-					// 接收方已离开（超时或取消），记录日志
-					// 不阻塞后续 tasks
+					// 接收方已离开（超时或取消），不阻塞后续 tasks
 				}
 			}
 
 			batch.Clear()
 			pendingTasks = pendingTasks[:0]
+			pendingRecords = 0
+		}
+
+		addTask := func(task *WriteTask) {
+			for _, rec := range task.Records {
+				batch.Put(walKey(rec.MarketID, rec.SeqID), rec.Data)
+			}
+			pendingTasks = append(pendingTasks, task)
+			pendingRecords += len(task.Records)
+		}
+
+		// shutdownDrain 关闭前排空 channel 中剩余的任务并全部落盘。
+		// 调用方（engine）保证此时已没有生产者在写入。
+		shutdownDrain := func() {
+			for {
+				select {
+				case task := <-e.batchChan:
+					if task.isFlush {
+						continue
+					}
+					addTask(task)
+					if pendingRecords >= MaxBatchSize {
+						flush()
+					}
+				default:
+					flush()
+					return
+				}
+			}
 		}
 
 		for {
 			select {
 			case <-e.stopChan:
-				close(e.batchChan) // 关闭 channel，让 Append 感知到
-				// 先把 channel 里剩下的都读出来
-				for len(e.batchChan) > 0 {
-					task := <-e.batchChan
-					if !task.isFlush {
-						batch.Put(task.Key, task.Data)
-					}
-					pendingTasks = append(pendingTasks, task)
-					if len(pendingTasks) >= defaultBatchSize {
-						flush()
-					}
-				}
-				flush()
+				shutdownDrain()
 				return
 			case task := <-e.batchChan:
 				// 处理 flush 任务：触发刷盘但不写入数据
@@ -232,54 +243,59 @@ func (e *WALEngine) startGroupCommitter() {
 					task.Done <- nil
 					continue
 				}
-				batch.Put(task.Key, task.Data)
-				pendingTasks = append(pendingTasks, task)
-				if len(pendingTasks) >= defaultBatchSize {
-					flush()
+
+				addTask(task)
+
+				// 攒批：继续收取 channel 中已到达的任务，
+				// 直到满 MaxBatchSize 条或等待超过 MaxFlushDelay
+				timer := time.NewTimer(MaxFlushDelay)
+			gather:
+				for pendingRecords < MaxBatchSize {
+					select {
+					case t2 := <-e.batchChan:
+						if t2.isFlush {
+							flush()
+							t2.Done <- nil
+							continue
+						}
+						addTask(t2)
+					case <-timer.C:
+						break gather
+					case <-e.stopChan:
+						timer.Stop()
+						shutdownDrain()
+						return
+					}
 				}
-			case <-ticker.C:
+				timer.Stop()
 				flush()
-				break
 			}
 		}
 	}()
 }
 
-// Append 写入并等待刷盘完成（同步接口）
-func (e *WALEngine) Append(marketID string, seqID uint64, data []byte) error {
+// AppendBatch 提交一批记录，阻塞到这批记录全部 durable 才返回。
+// 一批要么全部落盘要么全部失败，不存在部分成功。
+func (e *WALEngine) AppendBatch(records []WALRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+
 	done := make(chan error, 1)
-	task := &WriteTask{Key: walKey(marketID, seqID), SeqID: seqID, Data: data, Done: done}
+	task := &WriteTask{Records: records, Done: done}
+
 	select {
 	case <-e.stopChan:
 		return common.ErrWALShutdown // 拒绝新写入
 	case e.batchChan <- task:
-		// 同时监听 WAL 关闭信号
 		select {
 		case err := <-done:
 			return err
 		case <-e.stopChan:
+			// 关闭竞态：任务可能已被 shutdownDrain 落盘，也可能没有。
+			// 调用方（engine）在关闭 WAL 前会先停掉所有生产者，正常路径走不到这里。
 			return common.ErrWALShutdown
 		}
-	case <-time.After(100 * time.Millisecond):
-		return common.ErrWALTimeout
-	}
-}
-
-// AppendAsync 异步写入 WAL，刷盘完成后通过回调通知
-// callback 会在后台 goroutine 中被调用，注意线程安全
-func (e *WALEngine) AppendAsync(marketID string, seqID uint64, data []byte, callback WALCallback) error {
-	task := &WriteTask{
-		Key:      walKey(marketID, seqID),
-		SeqID:    seqID,
-		Data:     data,
-		Done:     make(chan error, 1), // 仍需 Done 防止阻塞
-		Callback: callback,
-	}
-	select {
-	case <-e.stopChan:
-		return common.ErrWALShutdown
-	case e.batchChan <- task:
-		return nil // 立即返回，不等待
 	case <-time.After(100 * time.Millisecond):
 		return common.ErrWALTimeout
 	}
@@ -303,21 +319,6 @@ func (e *WALEngine) Flush() error {
 	case <-time.After(100 * time.Millisecond):
 		return common.ErrWALTimeout
 	}
-}
-
-// 写入+刷盘
-func (e *WALEngine) AppendAndFlush(marketID string, seqID uint64, data []byte) error {
-	batch := grocksdb.NewWriteBatch()
-	defer batch.Destroy()
-
-	batch.Put(walKey(marketID, seqID), data)
-
-	// 使用 Sync 写选项（立即 fsync，最慢但最安全）
-	woSync := grocksdb.NewDefaultWriteOptions()
-	woSync.SetSync(true)
-	defer woSync.Destroy()
-
-	return e.db.Write(woSync, batch)
 }
 
 // ReadLogs 读取指定市场中 seqID 大于 lastProcessedSeq 的日志
@@ -384,63 +385,6 @@ func walKey(marketID string, seqID uint64) []byte {
 // seqFromWALKey 从复合 key 中解析 seqID（最后 8 字节）
 func seqFromWALKey(key []byte) uint64 {
 	return binary.BigEndian.Uint64(key[len(key)-8:])
-}
-
-// WALBatch WAL 批量写入缓冲区（单线程使用）
-type WALBatch struct {
-	batch *grocksdb.WriteBatch
-	size  int
-}
-
-// NewWALBatch 创建新的 WAL 批量缓冲区
-func NewWALBatch() *WALBatch {
-	return &WALBatch{
-		batch: grocksdb.NewWriteBatch(),
-	}
-}
-
-// Append 添加命令到批量缓冲区
-func (b *WALBatch) Append(marketID string, seqID uint64, data []byte) error {
-	if b.batch == nil {
-		b.batch = grocksdb.NewWriteBatch()
-	}
-	b.batch.Put(walKey(marketID, seqID), data)
-	b.size++
-	return nil
-}
-
-// Size 返回当前缓冲区中的命令数量
-func (b *WALBatch) Size() int {
-	return b.size
-}
-
-// Flush 将缓冲区写入 WAL 并刷盘
-func (b *WALBatch) Flush(engine *WALEngine) error {
-	if b.size == 0 {
-		return nil
-	}
-
-	// 使用 Sync 写选项立即刷盘
-	woSync := grocksdb.NewDefaultWriteOptions()
-	woSync.SetSync(true)
-	defer woSync.Destroy()
-
-	err := engine.db.Write(woSync, b.batch)
-	if err != nil {
-		return err
-	}
-
-	// 清空缓冲区
-	b.batch.Clear()
-	b.size = 0
-	return nil
-}
-
-// Destroy 销毁批量缓冲区
-func (b *WALBatch) Destroy() {
-	if b.batch != nil {
-		b.batch.Destroy()
-	}
 }
 
 // WALEntry WAL 条目

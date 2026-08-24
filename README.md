@@ -21,8 +21,8 @@ Key characteristics:
 go build ./...
 go test ./matching/... ./persistence/...
 
-# Benchmarks (matching, WAL, LLRB-vs-skiplist comparisons)
-go test -bench=. -benchmem ./matching/...
+# Benchmarks (matching, WAL, LLRB-vs-skiplist comparisons; behind the `bench` build tag)
+go test -tags bench -bench=. -benchmem ./matching/...
 ```
 
 To run the AI order query agent, configure the LLM backend (Alibaba Cloud Bailian, DashScope OpenAI-compatible mode) via environment variables:
@@ -69,7 +69,8 @@ orderbook-wal-lab/
 │   ├── memory.go                # MemoryPublishLog sink (testing)
 │   └── discard.go               # DiscardPublishLog sink (benchmarks)
 ├── persistence/
-│   ├── wal.go                   # WALEngine (RocksDB), group-commit goroutine, WALBatch, replay helpers
+│   ├── wal.go                   # WALEngine (RocksDB): AppendBatch + group-commit goroutine,
+│   │                            #   WALRecord, replay helpers
 │   ├── order_store.go           # OrderStore (SQLite): implements PublishLog, builds the order_events
 │   │                            #   fact table + orders state projection, preloads state on restart
 │   └── order_query.go           # Query layer: OrderRow/EventRow/TradeRow/OrderFilter and the
@@ -83,7 +84,7 @@ orderbook-wal-lab/
                                  #   the 6 OrderStore queries as LLM-callable tools
 ```
 
-Note: `matching/consumer.go` and `matching/skiplist.go` are comment-only stubs; the actual consumer logic lives in `OrderBook.OnEvent`, and the actual skiplist implementation is in `matching/structure/pooled_skiplist.go`.
+Note: `matching/consumer.go` and `matching/skiplist.go` are comment-only stubs; the actual consumer logic lives in `OrderBook.OnBatch`, and the actual skiplist implementation is in `matching/structure/pooled_skiplist.go`.
 
 Dependency directions:
 
@@ -109,17 +110,20 @@ PlaceOrder / AmendOrder / CancelOrder
  marshal Command (JSON/sonic)
         ▼
 EnqueueCommand ──RingBuffer.Claim/Commit──► RingBuffer[InputEvent] (cap 32768)
-        (lock-free MPSC, CAS + spin                 │  consumer loop (busy-spin)
-         backpressure when full)                    ▼
-                                            OrderBook.OnEvent → processCommand
+        (lock-free MPSC, CAS + spin                 │  consumer loop (busy-spin,
+         backpressure when full)                     │  drains up to 1024 events per batch)
+                                                    ▼
+                                            OrderBook.OnBatch
                                                     │
-                                                    ├─ 1. SeqID guard: assign cmd.SeqID,
+                                                    ├─ 1. SeqID guard (prepareCommand):
+                                                    │      assign cmd.SeqID,
                                                     │      gaps → suspend market, dups dropped
                                                     │
-                                                    ├─ 2. WAL append + group commit
-                                                    │      (see WAL flow below) — BEFORE matching
+                                                    ├─ 2. WAL AppendBatch + group commit
+                                                    │      (see WAL flow below) — BEFORE matching;
+                                                    │      the whole batch must be durable first
                                                     │
-                                                    ├─ 3. executeCommand:
+                                                    ├─ 3. executeCommand (in order):
                                                     │      state check (Running/Suspended/Halted)
                                                     │      → placeOrder / cancelOrder / amendOrder
                                                     │
@@ -180,7 +184,7 @@ orders → matching engine → orderlog.OrderBookLog events
 
 ## WAL Flow
 
-The WAL lives in `persistence/wal.go` and has **two write paths**, plus replay helpers used during recovery.
+The WAL lives in `persistence/wal.go`. There is **one write path**: every producer — including each order book's consumer goroutine — writes through `WALEngine.AppendBatch` and the channel-based group committer.
 
 ### Concurrency management & pipeline
 
@@ -188,63 +192,58 @@ The WAL lives in `persistence/wal.go` and has **two write paths**, plus replay h
 flowchart TD
     subgraph Producers["Producer goroutines (any number)"]
         OB["OrderBook consumer<br/>(hot path, per market)"]
-        APP["Append()<br/>sync API"]
-        ASYNC["AppendAsync()<br/>callback API"]
         FL["Flush()<br/>forced flush"]
     end
 
     subgraph Engine["WALEngine"]
-        WB["WALBatch<br/>in-memory WriteBatch<br/>per order book"]
         BC["batchChan<br/>chan *WriteTask (cap 100000)"]
         STOP["stopChan (closed by Close)"]
 
         subgraph GC["Group Committer goroutine (single)"]
             SEL{"select"}
+            GATHER["gather:<br/>up to MaxBatchSize = 1000 records<br/>or MaxFlushDelay = 1 ms"]
             RB["grocksdb.WriteBatch<br/>+ pendingTasks"]
             WRITE["db.Write(wo, batch)<br/>wo.Sync = false"]
             FLUSH["db.FlushWAL(true)"]
-            ACK["fan-out results:<br/>Callback goroutines<br/>+ Done channels"]
+            ACK["fan-out result:<br/>one Done channel per batch task"]
         end
     end
 
     DB[("RocksDB<br/>manual WAL flush<br/>WALBytesPerSync = 64KB")]
 
-    OB -->|"walBatch.Append(marketID, seqID, cmd)"| WB
-    WB -->|"every 5 ms or 1000 cmds:<br/>WALBatch.Flush → db.Write(Sync=true)<br/>(synchronous fsync, in consumer goroutine)"| DB
-
-    APP -->|"WriteTask (blocks until done,<br/>100 ms enqueue timeout)"| BC
-    ASYNC -->|"WriteTask (returns immediately)"| BC
+    OB -->|"AppendBatch([]WALRecord)<br/>blocks until durable,<br/>100 ms enqueue timeout"| BC
     FL -->|"isFlush task"| BC
 
     BC --> SEL
     STOP -->|"Close(): close(stopChan)"| SEL
-    SEL -->|"task received: batch.Put;<br/>flush at 1000 tasks"| RB
-    SEL -->|"50 ms ticker"| WRITE
-    SEL -->|"stopChan closed: close(batchChan),<br/>drain remaining tasks, final flush, exit"| RB
+    SEL -->|"batch task received"| GATHER
+    GATHER --> RB
+    SEL -->|"stopChan closed:<br/>drain remaining tasks, final flush, exit"| RB
     RB --> WRITE --> FLUSH --> ACK
     WRITE --> DB
     FLUSH --> DB
 
-    ACK -->|"err per task"| APP
-    ACK -->|"go callback(seqID, err)"| ASYNC
+    ACK -->|"err per batch"| OB
 ```
 
 ### How it works
 
-1. **Hot path (used by the matching engine today)**: each `OrderBook` owns a `WALBatch` — an in-memory `grocksdb.WriteBatch`. Every command is marshaled and appended *before matching*. The batch is flushed every **5 ms or 1000 commands** via `db.Write` with `Sync(true)` — a synchronous, fsync'd group commit executed inside the book's consumer goroutine. A flush failure suspends the market.
+1. **Hot path (unified)**: the order book consumer drains a batch of commands from its ring buffer, marshals them into `[]WALRecord`, and calls `AppendBatch` — which blocks until the group committer has fsync'd the whole batch. Only then are the commands matched, in order. This makes WAL-before-matching strictly true: a command is never matched before it is durable. Query events act as barriers — pending commands are flushed and executed before the query is answered, so reads see a consistent view.
 
    **Key format**: WAL keys are composite `(marketID, seqID)` keys — `[2-byte big-endian marketID length][marketID bytes][8-byte big-endian seqID]`. Since SeqIDs are assigned per order book rather than globally, the market prefix gives each market its own ordered keyspace inside the shared RocksDB instance and prevents cross-market key collisions.
 
-2. **Channel-based group committer (standalone API)**: `WALEngine.startGroupCommitter` runs a single goroutine that drains `batchChan` (capacity 100,000):
+2. **Channel-based group committer**: `WALEngine.startGroupCommitter` runs a single goroutine that drains `batchChan` (capacity 100,000):
 
-   - Producers: `Append` (waits on a per-task `Done` channel), `AppendAsync` (returns immediately, result delivered via a `Callback` goroutine), and `Flush` (a marker task that forces a flush).
+   - Task granularity is one `AppendBatch` call (a slice of records), with a single `Done` channel per task — one ack per batch, not per record.
+   - Batching: after the first task of a batch arrives, the committer keeps gathering until **MaxBatchSize = 1000 records** or **MaxFlushDelay = 1 ms** has elapsed, whichever comes first.
+   - A flush is `db.Write` (with `Sync=false`) followed by `db.FlushWAL(true)`, then results are fanned out to the waiting `Done` channels. A batch either lands in full or fails in full (single `WriteBatch`, single flush).
+   - `Flush()` enqueues a marker task that forces any pending batch to be flushed and waits for it — used by tests and graceful shutdown.
    - Backpressure: producers time out after 100 ms if the channel is full (`ErrWALTimeout`).
-   - Flush triggers: 1000 batched tasks, or a 50 ms ticker. A flush is `db.Write` (with `Sync=false`) followed by `db.FlushWAL(true)`, then results are fanned out to callbacks and `Done` channels.
    - Flush statistics (count, avg/min/max latency, commands per flush) are tracked in `WALFlushStats`.
 
 3. **RocksDB configuration**: manual WAL flush mode, `WALBytesPerSync = 64KB` (RocksDB syncs the WAL file every 64KB written), 256MB max log file, keep 2 log files, no fsync per write — durability comes from the explicit group-commit flush.
 
-4. **Shutdown**: `Close()` closes `stopChan`; the committer then closes `batchChan` (so blocked producers fail fast with `ErrWALShutdown`), drains all remaining tasks, performs a final flush, and exits. Shutdown waits for the committer via a `WaitGroup` before closing the DB.
+4. **Shutdown**: `MatchingEngine.Shutdown` drains every book's ring buffer first — and since `AppendBatch` blocks until durable, all matched commands are on disk at that point. `Close()` then closes `stopChan`; the committer drains all remaining tasks, performs a final flush, and exits. Shutdown waits for the committer via a `WaitGroup` before closing the DB.
 
 5. **Recovery**: `ReadLogs(marketID, lastProcessedSeq, handler)`, `ReadRange(marketID, start, end)`, and `LastOffset(marketID)` support per-market replay through prefix-bounded iteration over each market's keyspace. After `RestoreFromSnapshot`, the engine replays each restored book separately: entries with `SeqID > book.LastCmdSeqID()` for that market are fed back through the normal `EnqueueCommand` path.
 
@@ -254,9 +253,16 @@ The WAL layer is **not finished** — the README describes the current state, an
 
 Known gaps:
 
-- The order book hot path bypasses the channel-based group committer (`Append`/`AppendAsync`): books write through `WALBatch` with a synchronous `Sync(true)` flush in the consumer goroutine. The committer goroutine runs but only serves benchmarks today. The two paths are candidates for unification.
 - `WALEngine.Close()` is not idempotent (calling it twice panics); engine shutdown does not automatically flush/close the WAL — callers must do it explicitly (`main.go` shows the intended sequence: `engine.Shutdown` → `walEngine.Close()`).
 - `RingBuffer.SupportRecover()` is an unimplemented stub; the `EngineManager` and the HA scaffolding in `common/models.go` are placeholders.
+
+## Durability Contract
+
+- A command is considered committed only after WAL `AppendBatch` returns nil (i.e. the group commit — `db.Write` + `FlushWAL(true)` — has completed).
+- The matching engine never mutates in-memory book state before WAL commit: `executeCommand` runs strictly after the batch containing the command is durable.
+- If `AppendBatch` returns an error or times out, the market is suspended and the affected commands are dropped.
+- After a process crash and restart, all committed commands are replayed exactly once: recovery restores the latest snapshot, then replays each market's WAL from the snapshotted `LastCmdSeqID`; replayed commands keep their original SeqIDs and re-appending them to the WAL is idempotent (same key, same value). Note this requires the host to call `RestoreFromSnapshot` on startup — the demo `main.go` does not wire this up yet.
+- Commands that were enqueued but not WAL-committed before a crash may be lost and must be retried by the client. The public API (`PlaceOrder`/`AmendOrder`/`CancelOrder`) returns after enqueue, not after commit, so clients must retry with idempotent order IDs.
 
 ## Dependencies
 
