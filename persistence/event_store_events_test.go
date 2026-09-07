@@ -25,26 +25,23 @@ func rejectLog(seqID uint64, marketID, orderID string, userID uint64, reason pro
 	return l
 }
 
-// orderCase is one event-stream scenario with the expected projection.
-type orderCase struct {
+// eventCase is one event-stream scenario with the expected stored event types.
+type eventCase struct {
 	name     string
 	logs     []*orderlog.OrderBookLog
-	orderID  string
-	want     OrderRow // only Price/Qty/FilledQty/RemainingQty/Status are compared
-	wantEvts []string // expected event_type sequence (empty = skip check)
-	extra    func(t *testing.T, store *OrderStore)
+	wantEvts []string
 }
 
-func TestOrderStoreEventMatrix(t *testing.T) {
-	cases := []orderCase{
+// TestEventStoreEventMatrix verifies that every engine scenario is journaled
+// as the expected sequence of stored event types, in order.
+func TestEventStoreEventMatrix(t *testing.T) {
+	cases := []eventCase{
 		{
 			name: "amend_price_and_size",
 			logs: []*orderlog.OrderBookLog{
 				orderlog.NewOpenLog(1, "BTC-USDT", "a1", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS),
 				orderlog.NewAmendLog(2, "BTC-USDT", "a1", 100, common.Sell, d(30100), d(8), d(30000), d(10), common.Limit, matrixTS+1),
 			},
-			orderID:  "a1",
-			want:     OrderRow{Price: "30100", Qty: "8", FilledQty: "0", RemainingQty: "8", Status: OrderStatusOpen},
 			wantEvts: []string{EventTypeNew, EventTypeAmend},
 		},
 		{
@@ -52,11 +49,8 @@ func TestOrderStoreEventMatrix(t *testing.T) {
 			logs: []*orderlog.OrderBookLog{
 				orderlog.NewOpenLog(1, "BTC-USDT", "a2", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS),
 				orderlog.NewMatchLog(2, 1, "BTC-USDT", "t", 200, common.Buy, common.IOC, "a2", 100, d(30000), d(5), matrixTS+1),
-				// Amend reduces remaining from 5 to 4: qty = filled(5) + remaining(4)
 				orderlog.NewAmendLog(3, "BTC-USDT", "a2", 100, common.Sell, d(30000), d(4), d(30000), d(5), common.Limit, matrixTS+2),
 			},
-			orderID:  "a2",
-			want:     OrderRow{Price: "30000", Qty: "9", FilledQty: "5", RemainingQty: "4", Status: OrderStatusPartial},
 			wantEvts: []string{EventTypeNew, EventTypeMatch, EventTypeAmend},
 		},
 		{
@@ -65,8 +59,6 @@ func TestOrderStoreEventMatrix(t *testing.T) {
 				orderlog.NewOpenLog(1, "BTC-USDT", "f1", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS),
 				orderlog.NewMatchLog(2, 1, "BTC-USDT", "t", 200, common.Buy, common.IOC, "f1", 100, d(30000), d(10), matrixTS+1),
 			},
-			orderID:  "f1",
-			want:     OrderRow{Price: "30000", Qty: "10", FilledQty: "10", RemainingQty: "0", Status: OrderStatusFilled},
 			wantEvts: []string{EventTypeNew, EventTypeMatch},
 		},
 		{
@@ -76,24 +68,13 @@ func TestOrderStoreEventMatrix(t *testing.T) {
 				orderlog.NewMatchLog(2, 1, "BTC-USDT", "t1", 200, common.Buy, common.IOC, "f2", 100, d(30000), d(4), matrixTS+1),
 				orderlog.NewMatchLog(3, 2, "BTC-USDT", "t2", 201, common.Buy, common.IOC, "f2", 100, d(30000), d(6), matrixTS+2),
 			},
-			orderID:  "f2",
-			want:     OrderRow{Price: "30000", Qty: "10", FilledQty: "10", RemainingQty: "0", Status: OrderStatusFilled},
 			wantEvts: []string{EventTypeNew, EventTypeMatch, EventTypeMatch},
-			extra: func(t *testing.T, store *OrderStore) {
-				trades, err := store.GetOrderTrades("f2")
-				require.NoError(t, err)
-				require.Len(t, trades, 2)
-				assert.Equal(t, uint64(1), trades[0].TradeID)
-				assert.Equal(t, uint64(2), trades[1].TradeID)
-			},
 		},
 		{
 			name: "fok_reject_insufficient_size",
 			logs: []*orderlog.OrderBookLog{
 				rejectLog(1, "BTC-USDT", "k1", 100, protocol.RejectReasonInsufficientSize, common.Buy, common.FOK, d(30000), d(10), matrixTS),
 			},
-			orderID:  "k1",
-			want:     OrderRow{Price: "30000", Qty: "10", FilledQty: "0", RemainingQty: "0", Status: OrderStatusRejected},
 			wantEvts: []string{EventTypeReject},
 		},
 		{
@@ -101,8 +82,6 @@ func TestOrderStoreEventMatrix(t *testing.T) {
 			logs: []*orderlog.OrderBookLog{
 				rejectLog(1, "BTC-USDT", "p1", 100, protocol.RejectReasonPostOnlyMatch, common.Sell, common.PostOnly, d(30000), d(5), matrixTS),
 			},
-			orderID:  "p1",
-			want:     OrderRow{Price: "30000", Qty: "5", FilledQty: "0", RemainingQty: "0", Status: OrderStatusRejected},
 			wantEvts: []string{EventTypeReject},
 		},
 		{
@@ -110,79 +89,49 @@ func TestOrderStoreEventMatrix(t *testing.T) {
 			logs: []*orderlog.OrderBookLog{
 				orderlog.NewMatchLog(1, 1, "BTC-USDT", "mk1", 100, common.Buy, common.Market, "mm1", 200, d(30000), d(3), matrixTS),
 				orderlog.NewMatchLog(2, 2, "BTC-USDT", "mk1", 100, common.Buy, common.Market, "mm2", 201, d(30010), d(4), matrixTS+1),
-				// Remaining 3 unmatched -> residual reject; qty = filled(7) + remaining(3)
 				rejectLog(3, "BTC-USDT", "mk1", 100, protocol.RejectReasonNoLiquidity, common.Buy, common.Market, d(30010), d(3), matrixTS+2),
 			},
-			orderID:  "mk1",
-			want:     OrderRow{Price: "30010", Qty: "10", FilledQty: "7", RemainingQty: "0", Status: OrderStatusRejected},
 			wantEvts: []string{EventTypeMatch, EventTypeMatch, EventTypeReject},
-			extra: func(t *testing.T, store *OrderStore) {
-				trades, err := store.GetOrderTrades("mk1")
-				require.NoError(t, err)
-				require.Len(t, trades, 2)
-				assert.Equal(t, "taker", trades[0].Role)
-				assert.Equal(t, "30000", trades[0].Price)
-				assert.Equal(t, "30010", trades[1].Price)
-			},
 		},
 		{
-			// Iceberg replenish emits a second open with only the new visible
-			// size; hidden size is not in the log, so qty under-counts the true
-			// total. This case documents the simplification.
+			// Iceberg replenish emits a second open with only the new visible size.
 			name: "iceberg_replenish",
 			logs: []*orderlog.OrderBookLog{
 				orderlog.NewOpenLog(1, "BTC-USDT", "i1", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS),
 				orderlog.NewMatchLog(2, 1, "BTC-USDT", "t", 200, common.Buy, common.IOC, "i1", 100, d(30000), d(10), matrixTS+1),
 				orderlog.NewOpenLog(3, "BTC-USDT", "i1", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS+2),
 			},
-			orderID:  "i1",
-			want:     OrderRow{Price: "30000", Qty: "20", FilledQty: "10", RemainingQty: "10", Status: OrderStatusPartial},
 			wantEvts: []string{EventTypeNew, EventTypeMatch, EventTypeNew},
 		},
 		{
-			// A duplicate-order-id reject must not clobber the resting order
-			// that already owns the ID.
-			name: "duplicate_id_reject_does_not_touch_resting_order",
+			// A duplicate-order-id reject is journaled alongside the resting
+			// order's open event; the timeline stays complete.
+			name: "duplicate_id_reject_journaled",
 			logs: []*orderlog.OrderBookLog{
 				orderlog.NewOpenLog(1, "BTC-USDT", "d1", 100, common.Sell, d(30000), d(10), common.Limit, matrixTS),
 				rejectLog(2, "BTC-USDT", "d1", 100, protocol.RejectReasonDuplicateID, common.Side(0), common.OrderType(""), udecimal.Decimal{}, udecimal.Decimal{}, matrixTS+1),
 			},
-			orderID:  "d1",
-			want:     OrderRow{Price: "30000", Qty: "10", FilledQty: "0", RemainingQty: "10", Status: OrderStatusOpen},
 			wantEvts: []string{EventTypeNew, EventTypeReject},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store, err := NewOrderStore(filepath.Join(t.TempDir(), "orders.db"))
+			store, err := NewEventStore(filepath.Join(t.TempDir(), "order_book.db"))
 			require.NoError(t, err)
 			defer store.Close()
 
+			chainRoll(0, tc.logs...)
 			store.Publish(tc.logs)
 			for _, l := range tc.logs {
 				orderlog.ReleaseBookLog(l)
 			}
+			require.NoError(t, store.Flush())
 
-			got, err := store.GetOrder(tc.orderID)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want.Price, got.Price, "price")
-			assert.Equal(t, tc.want.Qty, got.Qty, "qty")
-			assert.Equal(t, tc.want.FilledQty, got.FilledQty, "filled_qty")
-			assert.Equal(t, tc.want.RemainingQty, got.RemainingQty, "remaining_qty")
-			assert.Equal(t, tc.want.Status, got.Status, "status")
-
-			if tc.wantEvts != nil {
-				events, err := store.GetOrderEvents(tc.orderID)
-				require.NoError(t, err)
-				require.Len(t, events, len(tc.wantEvts))
-				for i, wantType := range tc.wantEvts {
-					assert.Equal(t, wantType, events[i].EventType, "event %d", i)
-				}
-			}
-
-			if tc.extra != nil {
-				tc.extra(t, store)
+			events := queryEvents(t, store, "BTC-USDT")
+			require.Len(t, events, len(tc.wantEvts))
+			for i, wantType := range tc.wantEvts {
+				assert.Equal(t, wantType, events[i].EventType, "event %d", i)
 			}
 		})
 	}

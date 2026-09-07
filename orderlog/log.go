@@ -1,6 +1,9 @@
 package orderlog
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"hash/fnv"
 	"sync"
 	"time"
 
@@ -47,6 +50,69 @@ type OrderBookLog struct {
 	RejectReason protocol.RejectReason `json:"reject_reason,omitempty"` // Reason for rejection, only set for Reject events
 	Timestamp    int64                 `json:"timestamp"`               // Command timestamp for determinism
 	CreatedAt    time.Time             `json:"created_at"`
+
+	// Hash chain fields. PrevHash is the Hash of the previous event on the same
+	// market (0 for the first event after genesis/snapshot restore); Hash covers
+	// PrevHash + all semantic fields above. Any missing, duplicated, reordered,
+	// or altered event breaks the chain. CreatedAt is wall-clock and therefore
+	// deliberately excluded from the hash input.
+	PrevHash uint64 `json:"prev_hash,omitempty"`
+	Hash     uint64 `json:"hash,omitempty"`
+}
+
+// chainContent is the canonical semantic view of an event used as hash input.
+// Only deterministic fields are included — replayed events must reproduce the
+// exact same hash as the original run.
+type chainContent struct {
+	SeqID        uint64                `json:"seq_id"`
+	TradeID      uint64                `json:"trade_id,omitempty"`
+	Type         protocol.LogType      `json:"type"`
+	MarketID     string                `json:"market_id"`
+	Side         common.Side           `json:"side"`
+	Price        udecimal.Decimal      `json:"price"`
+	Size         udecimal.Decimal      `json:"size"`
+	Amount       udecimal.Decimal      `json:"amount,omitempty"`
+	OldPrice     udecimal.Decimal      `json:"old_price,omitempty"`
+	OldSize      udecimal.Decimal      `json:"old_size,omitempty"`
+	OrderID      string                `json:"order_id"`
+	UserID       uint64                `json:"user_id"`
+	OrderType    common.OrderType      `json:"order_type,omitempty"`
+	MakerOrderID string                `json:"maker_order_id,omitempty"`
+	MakerUserID  uint64                `json:"maker_user_id,omitempty"`
+	RejectReason protocol.RejectReason `json:"reject_reason,omitempty"`
+	Timestamp    int64                 `json:"timestamp"`
+}
+
+// ChainHash computes H(prev, event): FNV-1a over prev chained with the event's
+// canonical semantic content. The chain head (latest Hash) is a compact
+// fingerprint of the market's entire event history.
+func ChainHash(prev uint64, l *OrderBookLog) uint64 {
+	h := fnv.New64a()
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], prev)
+	_, _ = h.Write(b[:])
+	// struct field order is fixed, so JSON is a deterministic encoding here
+	payload, _ := json.Marshal(chainContent{
+		SeqID:        l.SeqID,
+		TradeID:      l.TradeID,
+		Type:         l.Type,
+		MarketID:     l.MarketID,
+		Side:         l.Side,
+		Price:        l.Price,
+		Size:         l.Size,
+		Amount:       l.Amount,
+		OldPrice:     l.OldPrice,
+		OldSize:      l.OldSize,
+		OrderID:      l.OrderID,
+		UserID:       l.UserID,
+		OrderType:    l.OrderType,
+		MakerOrderID: l.MakerOrderID,
+		MakerUserID:  l.MakerUserID,
+		RejectReason: l.RejectReason,
+		Timestamp:    l.Timestamp,
+	})
+	_, _ = h.Write(payload)
+	return h.Sum64()
 }
 
 var bookLogPool = sync.Pool{

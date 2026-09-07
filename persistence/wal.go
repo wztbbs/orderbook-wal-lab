@@ -9,8 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/linxGnu/grocksdb"
 	"orderbook-wal-lab/common"
+
+	"github.com/linxGnu/grocksdb"
 )
 
 const (
@@ -165,113 +166,141 @@ func (e *WALEngine) startGroupCommitter() {
 	// 确保关闭的时候，等待该函数执行完毕
 	e.waitStopMu.Add(1)
 
+	c := &groupCommitter{
+		db:        e.db,
+		wo:        e.wo,
+		batchChan: e.batchChan,
+		stopChan:  e.stopChan,
+		stats:     e.FlushStats,
+		batch:     grocksdb.NewWriteBatch(),
+	}
+
 	go func() {
 		defer e.waitStopMu.Done()
-
-		batch := grocksdb.NewWriteBatch()
-		defer batch.Destroy()
-
-		pendingTasks := make([]*WriteTask, 0, 64)
-		pendingRecords := 0
-
-		// flush 落盘当前批次，并通知所有等待的调用方
-		flush := func() {
-			if pendingRecords == 0 {
-				return
-			}
-
-			start := time.Now()
-			err := e.db.Write(e.wo, batch)
-			if err == nil {
-				err = e.db.FlushWAL(true)
-			}
-
-			// 记录刷盘耗时统计
-			e.FlushStats.RecordFlush(time.Since(start), pendingRecords)
-
-			for _, task := range pendingTasks {
-				select {
-				case task.Done <- err:
-					// 成功通知
-				default:
-					// 接收方已离开（超时或取消），不阻塞后续 tasks
-				}
-			}
-
-			batch.Clear()
-			pendingTasks = pendingTasks[:0]
-			pendingRecords = 0
-		}
-
-		addTask := func(task *WriteTask) {
-			for _, rec := range task.Records {
-				batch.Put(walKey(rec.MarketID, rec.SeqID), rec.Data)
-			}
-			pendingTasks = append(pendingTasks, task)
-			pendingRecords += len(task.Records)
-		}
-
-		// shutdownDrain 关闭前排空 channel 中剩余的任务并全部落盘。
-		// 调用方（engine）保证此时已没有生产者在写入。
-		shutdownDrain := func() {
-			for {
-				select {
-				case task := <-e.batchChan:
-					if task.isFlush {
-						continue
-					}
-					addTask(task)
-					if pendingRecords >= MaxBatchSize {
-						flush()
-					}
-				default:
-					flush()
-					return
-				}
-			}
-		}
-
-		for {
-			select {
-			case <-e.stopChan:
-				shutdownDrain()
-				return
-			case task := <-e.batchChan:
-				// 处理 flush 任务：触发刷盘但不写入数据
-				if task.isFlush {
-					flush()
-					task.Done <- nil
-					continue
-				}
-
-				addTask(task)
-
-				// 攒批：继续收取 channel 中已到达的任务，
-				// 直到满 MaxBatchSize 条或等待超过 MaxFlushDelay
-				timer := time.NewTimer(MaxFlushDelay)
-			gather:
-				for pendingRecords < MaxBatchSize {
-					select {
-					case t2 := <-e.batchChan:
-						if t2.isFlush {
-							flush()
-							t2.Done <- nil
-							continue
-						}
-						addTask(t2)
-					case <-timer.C:
-						break gather
-					case <-e.stopChan:
-						timer.Stop()
-						shutdownDrain()
-						return
-					}
-				}
-				timer.Stop()
-				flush()
-			}
-		}
+		defer c.batch.Destroy()
+		c.run()
 	}()
+}
+
+// groupCommitter 攒批 + group commit 的状态机，单协程运行。
+type groupCommitter struct {
+	db        *grocksdb.DB
+	wo        *grocksdb.WriteOptions
+	batchChan chan *WriteTask
+	stopChan  chan struct{}
+	stats     *WALFlushStats
+
+	batch          *grocksdb.WriteBatch
+	pendingTasks   []*WriteTask
+	pendingRecords int
+}
+
+// run 是 committer 的主循环：收到任务后攒批，攒满或超时即刷盘。
+func (c *groupCommitter) run() {
+	for {
+		select {
+		case <-c.stopChan:
+			c.shutdownDrain()
+			return
+		case task := <-c.batchChan:
+			// 处理 flush 任务：触发刷盘但不写入数据
+			if task.isFlush {
+				c.flush()
+				task.Done <- nil
+				continue
+			}
+
+			c.addTask(task)
+			if !c.gather() {
+				return
+			}
+			c.flush()
+		}
+	}
+}
+
+// gather 继续收取 channel 中已到达的任务，
+// 直到满 MaxBatchSize 条或等待超过 MaxFlushDelay。
+// 返回 false 表示收到停止信号且已排空，调用方应直接退出。
+func (c *groupCommitter) gather() bool {
+	timer := time.NewTimer(MaxFlushDelay)
+	defer timer.Stop()
+
+	for c.pendingRecords < MaxBatchSize {
+		select {
+		case t2 := <-c.batchChan:
+			if t2.isFlush {
+				c.flush()
+				t2.Done <- nil
+				continue
+			}
+			c.addTask(t2)
+		case <-timer.C:
+			return true
+		case <-c.stopChan:
+			c.shutdownDrain()
+			return false
+		}
+	}
+	return true
+}
+
+// addTask 把一个任务的记录追加进当前批次。
+func (c *groupCommitter) addTask(task *WriteTask) {
+	for _, rec := range task.Records {
+		c.batch.Put(walKey(rec.MarketID, rec.SeqID), rec.Data)
+	}
+	c.pendingTasks = append(c.pendingTasks, task)
+	c.pendingRecords += len(task.Records)
+}
+
+// flush 落盘当前批次，并通知所有等待的调用方。
+func (c *groupCommitter) flush() {
+	if c.pendingRecords == 0 {
+		return
+	}
+
+	start := time.Now()
+	err := c.db.Write(c.wo, c.batch)
+	if err == nil {
+		err = c.db.FlushWAL(true)
+	}
+
+	// 记录刷盘耗时统计
+	c.stats.RecordFlush(time.Since(start), c.pendingRecords)
+
+	for _, task := range c.pendingTasks {
+		select {
+		case task.Done <- err:
+			// 成功通知
+		default:
+			// 接收方已离开（超时或取消），不阻塞后续 tasks
+		}
+	}
+
+	c.batch.Clear()
+	c.pendingTasks = c.pendingTasks[:0]
+	c.pendingRecords = 0
+}
+
+// shutdownDrain 关闭前排空 channel 中剩余的任务并全部落盘。
+// 调用方（engine）保证此时已没有生产者在写入。
+func (c *groupCommitter) shutdownDrain() {
+	for {
+		select {
+		case task := <-c.batchChan:
+			if task.isFlush {
+				continue
+			}
+			c.addTask(task)
+			if c.pendingRecords >= MaxBatchSize {
+				c.flush()
+			}
+		default:
+			c.flush()
+			return
+		}
+	}
 }
 
 // AppendBatch 提交一批记录，阻塞到这批记录全部 durable 才返回。

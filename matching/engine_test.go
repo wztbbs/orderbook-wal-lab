@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	common2 "orderbook-wal-lab/common"
 	"orderbook-wal-lab/matching/protocol"
 	"orderbook-wal-lab/orderlog"
+	"orderbook-wal-lab/persistence"
 )
 
 func TestMatchingEngine(t *testing.T) {
@@ -290,12 +292,12 @@ func TestEngineSnapshotRestore(t *testing.T) {
 	assert.NotNil(t, meta)
 	assert.NotZero(t, meta.Timestamp)
 
-	// Verify Files Created
-	assert.FileExists(t, filepath.Join(tmpDir, "snapshot.bin"))
-	assert.FileExists(t, filepath.Join(tmpDir, "metadata.json"))
+	// Verify Files Created (first snapshot goes to generation 0)
+	assert.FileExists(t, filepath.Join(tmpDir, "snapshot.0", "snapshot.bin"))
+	assert.FileExists(t, filepath.Join(tmpDir, "snapshot.0", "metadata.json"))
 
 	// Verify Metadata Content
-	metaContent, err := os.ReadFile(filepath.Join(tmpDir, "metadata.json"))
+	metaContent, err := os.ReadFile(filepath.Join(tmpDir, "snapshot.0", "metadata.json"))
 	assert.NoError(t, err)
 	var readMeta SnapshotMetadata
 	err = json.Unmarshal(metaContent, &readMeta)
@@ -345,6 +347,407 @@ func TestEngineSnapshotRestore(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int64(0), stats1After.BidOrderCount) // Consumed
 	assert.Equal(t, int64(0), stats1After.AskOrderCount) // Consumed
+}
+
+func TestEngineSnapshotGenerationFallback(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "snapshot_fallback_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(tmpDir)
+
+	ctx := context.Background()
+	publishTrader := orderlog.NewMemoryPublishLog()
+	engine := NewMatchingEngine(publishTrader)
+
+	market := "BTC-USDT"
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	placeBuy := func(orderID string) {
+		err := engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+			OrderID:   orderID,
+			Side:      common2.Buy,
+			OrderType: common2.Limit,
+			Price:     udecimal.MustFromInt64(50000, 0).String(),
+			Size:      udecimal.MustFromInt64(1, 0).String(),
+			UserID:    uint64(1),
+		})
+		assert.NoError(t, err)
+	}
+
+	// Generation 0: one order
+	placeBuy("order-1")
+	time.Sleep(100 * time.Millisecond)
+	meta1, err := engine.TakeSnapshot(tmpDir)
+	assert.NoError(t, err)
+	assert.DirExists(t, filepath.Join(tmpDir, "snapshot.0"))
+
+	// Generation 1: two orders
+	placeBuy("order-2")
+	time.Sleep(100 * time.Millisecond)
+	meta2, err := engine.TakeSnapshot(tmpDir)
+	assert.NoError(t, err)
+	assert.DirExists(t, filepath.Join(tmpDir, "snapshot.1"))
+	assert.Greater(t, meta2.GlobalLastCmdSeqID, meta1.GlobalLastCmdSeqID)
+
+	// Corrupt the latest generation: restore must fall back to generation 0
+	err = os.WriteFile(filepath.Join(tmpDir, "snapshot.1", "snapshot.bin"), []byte("garbage"), 0600)
+	assert.NoError(t, err)
+
+	newEngine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	restoredMeta, err := newEngine.RestoreFromSnapshot(tmpDir)
+	assert.NoError(t, err)
+	assert.Equal(t, meta1.GlobalLastCmdSeqID, restoredMeta.GlobalLastCmdSeqID)
+
+	// Restored state matches generation 0: only order-1 is present
+	book := newEngine.OrderBook(market)
+	assert.NotNil(t, book)
+	stats, err := book.GetStats()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(1), stats.BidOrderCount)
+}
+
+func TestEngineWALReplayEndToEnd(t *testing.T) {
+	snapDir, err := os.MkdirTemp("", "snap_replay_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(snapDir)
+	walDir, err := os.MkdirTemp("", "wal_replay_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(walDir)
+
+	ctx := context.Background()
+	market := "BTC-USDT"
+
+	placeBuy := func(engine *MatchingEngine, orderID string) {
+		err := engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+			OrderID:   orderID,
+			Side:      common2.Buy,
+			OrderType: common2.Limit,
+			Price:     udecimal.MustFromInt64(50000, 0).String(),
+			Size:      udecimal.MustFromInt64(1, 0).String(),
+			UserID:    uint64(1),
+		})
+		assert.NoError(t, err)
+	}
+
+	// First run: 2 orders -> snapshot -> 1 more order (only in WAL)
+	wal, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	engine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	engine.SetWALEngine(wal)
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	placeBuy(engine, "order-1")
+	placeBuy(engine, "order-2")
+	time.Sleep(200 * time.Millisecond)
+
+	_, err = engine.TakeSnapshot(snapDir)
+	assert.NoError(t, err)
+
+	placeBuy(engine, "order-3")
+	time.Sleep(200 * time.Millisecond)
+
+	assert.NoError(t, engine.Shutdown(ctx))
+	wal.Close()
+
+	// Restart on the same dirs: snapshot covers order-1/2, WAL replay adds order-3
+	wal2, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	defer wal2.Close()
+	newEngine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	newEngine.SetWALEngine(wal2)
+	defer func() { assert.NoError(t, newEngine.Shutdown(ctx)) }()
+
+	_, err = newEngine.RestoreFromSnapshot(snapDir)
+	assert.NoError(t, err)
+
+	// The replay barrier guarantees state is fully rebuilt once
+	// RestoreFromSnapshot returns — no sleep needed here.
+	book := newEngine.OrderBook(market)
+	assert.NotNil(t, book)
+	stats, err := book.GetStats()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(3), stats.BidOrderCount)
+
+	// Replay must not produce new WAL writes: no flush happened on wal2
+	assert.Equal(t, int64(0), wal2.FlushStats.TotalCmdCount.Load())
+}
+
+func TestEngineWALReplayFailsFastOnCorruptRecord(t *testing.T) {
+	snapDir, err := os.MkdirTemp("", "snap_corrupt_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(snapDir)
+	walDir, err := os.MkdirTemp("", "wal_corrupt_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(walDir)
+
+	ctx := context.Background()
+	market := "BTC-USDT"
+
+	wal, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	engine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	engine.SetWALEngine(wal)
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	err = engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+		OrderID:   "order-1",
+		Side:      common2.Buy,
+		OrderType: common2.Limit,
+		Price:     udecimal.MustFromInt64(50000, 0).String(),
+		Size:      udecimal.MustFromInt64(1, 0).String(),
+		UserID:    uint64(1),
+	})
+	assert.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	_, err = engine.TakeSnapshot(snapDir)
+	assert.NoError(t, err)
+	assert.NoError(t, engine.Shutdown(ctx))
+
+	// Inject an undecodable WAL record after the snapshot point
+	err = wal.AppendBatch([]persistence.WALRecord{
+		{MarketID: market, SeqID: 100, Data: []byte("!!! not json !!!")},
+	})
+	assert.NoError(t, err)
+	wal.Close()
+
+	// Replay must fail fast instead of silently skipping the corrupt record
+	wal2, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	defer wal2.Close()
+	newEngine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	newEngine.SetWALEngine(wal2)
+	defer func() { _ = newEngine.Shutdown(ctx) }()
+
+	_, err = newEngine.RestoreFromSnapshot(snapDir)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "undecodable command")
+}
+
+func TestEngineWALReplayFailsOnSeqGap(t *testing.T) {
+	snapDir, err := os.MkdirTemp("", "snap_gap_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(snapDir)
+	walDir, err := os.MkdirTemp("", "wal_gap_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(walDir)
+
+	ctx := context.Background()
+	market := "BTC-USDT"
+
+	wal, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	engine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	engine.SetWALEngine(wal)
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	err = engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+		OrderID:   "order-1",
+		Side:      common2.Buy,
+		OrderType: common2.Limit,
+		Price:     udecimal.MustFromInt64(50000, 0).String(),
+		Size:      udecimal.MustFromInt64(1, 0).String(),
+		UserID:    uint64(1),
+	})
+	assert.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	_, err = engine.TakeSnapshot(snapDir)
+	assert.NoError(t, err)
+	assert.NoError(t, engine.Shutdown(ctx))
+
+	// Inject a VALID command but with a seq gap (next expected is 2, we write 6).
+	// prepareCommand drops it (market suspended on gap), so after replay
+	// lastCmdSeqID (1) != max replayed seq (6) — restore must fail.
+	payload, err := json.Marshal(&protocol.PlaceOrderCommand{
+		OrderID:   "order-gap",
+		Side:      common2.Buy,
+		OrderType: common2.Limit,
+		Price:     "50000",
+		Size:      "1",
+		UserID:    uint64(1),
+	})
+	assert.NoError(t, err)
+	cmdBytes, err := json.Marshal(&protocol.Command{
+		MarketID: market,
+		SeqID:    6,
+		Type:     protocol.CmdPlaceOrder,
+		Payload:  payload,
+	})
+	assert.NoError(t, err)
+	err = wal.AppendBatch([]persistence.WALRecord{
+		{MarketID: market, SeqID: 6, Data: cmdBytes},
+	})
+	assert.NoError(t, err)
+	wal.Close()
+
+	wal2, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	defer wal2.Close()
+	newEngine := NewMatchingEngine(orderlog.NewMemoryPublishLog())
+	newEngine.SetWALEngine(wal2)
+	defer func() { _ = newEngine.Shutdown(ctx) }()
+
+	_, err = newEngine.RestoreFromSnapshot(snapDir)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "max replayed seq")
+}
+
+// TestEngineWALReplayChainVerify runs the full stack — engine with a real
+// EventStore as the event sink — through crash and recovery, verifying that
+// replayed events are deduplicated by (symbol, seq_id) and the re-rolled
+// hash chain head matches the stored one.
+func TestEngineWALReplayChainVerify(t *testing.T) {
+	snapDir, err := os.MkdirTemp("", "snap_chain_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(snapDir)
+	walDir, err := os.MkdirTemp("", "wal_chain_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(walDir)
+	dbPath := filepath.Join(t.TempDir(), "order_book.db")
+
+	ctx := context.Background()
+	market := "BTC-USDT"
+
+	// First run: 1 resting order -> snapshot -> 1 matching order (match events)
+	wal, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	store, err := persistence.NewEventStore(dbPath)
+	assert.NoError(t, err)
+	engine := NewMatchingEngine(store)
+	engine.SetWALEngine(wal)
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	err = engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+		OrderID:   "maker-1",
+		Side:      common2.Buy,
+		OrderType: common2.Limit,
+		Price:     udecimal.MustFromInt64(50000, 0).String(),
+		Size:      udecimal.MustFromInt64(2, 0).String(),
+		UserID:    uint64(1),
+	})
+	assert.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	_, err = engine.TakeSnapshot(snapDir)
+	assert.NoError(t, err)
+
+	err = engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+		OrderID:   "taker-1",
+		Side:      common2.Sell,
+		OrderType: common2.Limit,
+		Price:     udecimal.MustFromInt64(50000, 0).String(),
+		Size:      udecimal.MustFromInt64(1, 0).String(),
+		UserID:    uint64(2),
+	})
+	assert.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	assert.NoError(t, engine.Shutdown(ctx))
+	wal.Close()
+	store.Close()
+
+	// Restart on the same dirs: replay regenerates and republishes the
+	// post-snapshot events; the store dedups them and the chain heads compared
+	// at the end must match.
+	wal2, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	defer wal2.Close()
+	store2, err := persistence.NewEventStore(dbPath)
+	assert.NoError(t, err)
+	defer store2.Close()
+	newEngine := NewMatchingEngine(store2)
+	newEngine.SetWALEngine(wal2)
+	defer func() { assert.NoError(t, newEngine.Shutdown(ctx)) }()
+
+	_, err = newEngine.RestoreFromSnapshot(snapDir)
+	assert.NoError(t, err)
+
+	// No divergence detected during dedup
+	assert.Equal(t, int64(0), store2.MismatchCount())
+
+	// Stored chain head == replayed chain head
+	book := newEngine.OrderBook(market)
+	assert.NotNil(t, book)
+	stored, err := store2.LastEventHash(market)
+	assert.NoError(t, err)
+	assert.NotZero(t, stored)
+	assert.Equal(t, stored, book.EventChainHash())
+
+	// Replay did not write to the WAL
+	assert.Equal(t, int64(0), wal2.FlushStats.TotalCmdCount.Load())
+
+	// State: maker-1 partially filled (1 remaining), taker-1 gone
+	stats, err := book.GetStats()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(1), stats.BidOrderCount)
+}
+
+// TestEngineWALReplayChainTamper: if the stored event history was altered,
+// the chain head comparison must refuse to start.
+func TestEngineWALReplayChainTamper(t *testing.T) {
+	snapDir, err := os.MkdirTemp("", "snap_tamper_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(snapDir)
+	walDir, err := os.MkdirTemp("", "wal_tamper_test")
+	assert.NoError(t, err)
+	defer os.RemoveAll(walDir)
+	dbPath := filepath.Join(t.TempDir(), "order_book.db")
+
+	ctx := context.Background()
+	market := "BTC-USDT"
+
+	wal, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	store, err := persistence.NewEventStore(dbPath)
+	assert.NoError(t, err)
+	engine := NewMatchingEngine(store)
+	engine.SetWALEngine(wal)
+	_, err = engine.AddOrderBook("admin", market)
+	assert.NoError(t, err)
+
+	err = engine.PlaceOrder(ctx, market, &protocol.PlaceOrderCommand{
+		OrderID:   "order-1",
+		Side:      common2.Buy,
+		OrderType: common2.Limit,
+		Price:     udecimal.MustFromInt64(50000, 0).String(),
+		Size:      udecimal.MustFromInt64(1, 0).String(),
+		UserID:    uint64(1),
+	})
+	assert.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	_, err = engine.TakeSnapshot(snapDir)
+	assert.NoError(t, err)
+	assert.NoError(t, engine.Shutdown(ctx))
+	wal.Close()
+	store.Close()
+
+	// Tamper with the stored event history: flip the newest event's hash.
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	assert.NoError(t, err)
+	_, err = rawDB.Exec(`UPDATE order_book_events SET hash = hash + 1
+		WHERE symbol = ? AND seq_id = (SELECT MAX(seq_id) FROM order_book_events WHERE symbol = ?)`, market, market)
+	assert.NoError(t, err)
+	rawDB.Close()
+
+	// Recovery must refuse: replayed chain head != stored (tampered) head
+	wal2, err := persistence.NewWALEngine(walDir)
+	assert.NoError(t, err)
+	defer wal2.Close()
+	store2, err := persistence.NewEventStore(dbPath)
+	assert.NoError(t, err)
+	defer store2.Close()
+	newEngine := NewMatchingEngine(store2)
+	newEngine.SetWALEngine(wal2)
+	defer func() { _ = newEngine.Shutdown(ctx) }()
+
+	_, err = newEngine.RestoreFromSnapshot(snapDir)
+	assert.Error(t, err)
 }
 
 func TestManagement_CreateMarket(t *testing.T) {

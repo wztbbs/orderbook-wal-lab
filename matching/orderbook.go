@@ -84,6 +84,10 @@ type OrderBook struct {
 	// WAL 持久化（单线程顺序处理）
 	walEngine *persistence.WALEngine // WAL 引擎
 
+	// 事件哈希链头（仅 consumer goroutine 访问）：最近一条已发布事件的 Hash，
+	// 0 表示创世起点。快照保存、恢复还原，replay 从该锚点继续滚链。
+	lastEventHash uint64
+
 	// consumer 批处理复用缓冲（仅 consumer goroutine 使用）
 	pendingCommands []*protocol.Command     // 已校验待撮合的命令
 	pendingRecords  []persistence.WALRecord // 与 pendingCommands 一一对应的 WAL 记录
@@ -154,6 +158,29 @@ func (book *OrderBook) EnqueueCommand(cmd *protocol.Command) error {
 	ev.Cmd = cmd
 	ev.Query = nil
 	ev.Resp = nil
+	ev.Replay = false
+
+	book.cmdBuffer.Commit(seq)
+	return nil
+}
+
+// ReplayCommand submits a WAL-replayed command to the order book's ring buffer.
+// Unlike EnqueueCommand it produces no new WAL record — replay only rebuilds
+// state and must not create side effects on the write path.
+func (book *OrderBook) ReplayCommand(cmd *protocol.Command) error {
+	if book.isShutdown.Load() {
+		return common.ErrShutdown
+	}
+
+	seq, ev := book.cmdBuffer.Claim()
+	if seq == -1 {
+		return common.ErrShutdown
+	}
+
+	ev.Cmd = cmd
+	ev.Query = nil
+	ev.Resp = nil
+	ev.Replay = true
 
 	book.cmdBuffer.Commit(seq)
 	return nil
@@ -270,6 +297,26 @@ func (book *OrderBook) LastCmdSeqID() uint64 {
 	return book.lastCmdSeqID.Load()
 }
 
+// barrier blocks until the book has processed every event enqueued before the
+// barrier query. Queries travel on the same ring buffer as commands and are
+// answered in order, so a returned barrier implies all prior commands are done.
+// Used to give WAL replay a hard completion boundary (no timeout: the book loop
+// is running, so the barrier is guaranteed to be answered eventually).
+func (book *OrderBook) barrier() error {
+	respChan := make(chan any, 1)
+	book.cmdBuffer.Publish(common.InputEvent{
+		Query: &protocol.GetStatsRequest{
+			MarketID: book.marketID,
+		},
+		Resp: respChan,
+	})
+
+	if _, ok := (<-respChan).(*protocol.GetStatsResponse); !ok {
+		return errors.New("unexpected barrier response type")
+	}
+	return nil
+}
+
 // Start starts the order book loop.
 func (book *OrderBook) Start() error {
 	book.cmdBuffer.Start()
@@ -286,6 +333,10 @@ func (book *OrderBook) OnBatch(events []*common.InputEvent) {
 
 	for _, ev := range events {
 		if ev.Cmd != nil {
+			if ev.Replay {
+				book.replayCommand(ev.Cmd)
+				continue
+			}
 			if book.prepareCommand(ev.Cmd) {
 				data, _ := book.serializer.Marshal(ev.Cmd)
 				book.pendingCommands = append(book.pendingCommands, ev.Cmd)
@@ -305,6 +356,18 @@ func (book *OrderBook) OnBatch(events []*common.InputEvent) {
 	}
 
 	book.flushPendingCommands()
+}
+
+// replayCommand executes a WAL-replayed command without re-appending it:
+// the record is already durable, and appending again would duplicate it.
+// Buffered normal commands are flushed first to preserve ordering.
+// prepareCommand 的顺序检查照常生效（重复丢弃、空洞暂停市场）。
+func (book *OrderBook) replayCommand(cmd *protocol.Command) {
+	book.flushPendingCommands()
+	if book.prepareCommand(cmd) {
+		book.executeCommand(cmd)
+		book.lastCmdSeqID.Store(cmd.SeqID)
+	}
 }
 
 // prepareCommand 分配并校验 SeqID。
@@ -382,7 +445,7 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 	case protocol.CmdSuspendMarket:
 		payload := &protocol.SuspendMarketCommand{}
 		if err := book.serializer.Unmarshal(cmd.Payload, payload); err != nil {
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 		book.handleSuspendMarket(payload)
@@ -390,7 +453,7 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 	case protocol.CmdResumeMarket:
 		payload := &protocol.ResumeMarketCommand{}
 		if err := book.serializer.Unmarshal(cmd.Payload, payload); err != nil {
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 		book.handleResumeMarket(payload)
@@ -398,7 +461,7 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 	case protocol.CmdUpdateConfig:
 		payload := &protocol.UpdateConfigCommand{}
 		if err := book.serializer.Unmarshal(cmd.Payload, payload); err != nil {
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 		book.handleUpdateConfig(payload)
@@ -408,17 +471,17 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 		*payload = protocol.PlaceOrderCommand{} // Reset before use
 		if err := book.serializer.Unmarshal(cmd.Payload, payload); err != nil {
 			placeOrderCmdPool.Put(payload)
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 
 		if book.state == protocol.OrderBookStateHalted {
-			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, cmd.Metadata)
+			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, payload.Timestamp)
 			placeOrderCmdPool.Put(payload)
 			return
 		}
 		if book.state == protocol.OrderBookStateSuspended {
-			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketSuspended, cmd.Metadata)
+			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketSuspended, payload.Timestamp)
 			placeOrderCmdPool.Put(payload)
 			return
 		}
@@ -430,13 +493,13 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 		*payload = protocol.CancelOrderCommand{} // Reset before use
 		if err := book.serializer.Unmarshal(cmd.Payload, payload); err != nil {
 			cancelOrderCmdPool.Put(payload)
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 
 		// Cancel is allowed in Suspended state, but not Halted
 		if book.state == protocol.OrderBookStateHalted {
-			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, cmd.Metadata)
+			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, payload.Timestamp)
 			cancelOrderCmdPool.Put(payload)
 			return
 		}
@@ -446,16 +509,16 @@ func (book *OrderBook) executeCommand(cmd *protocol.Command) {
 	case protocol.CmdAmendOrder:
 		var payload protocol.AmendOrderCommand
 		if err := book.serializer.Unmarshal(cmd.Payload, &payload); err != nil {
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, cmd.Metadata)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 
 		if book.state == protocol.OrderBookStateHalted {
-			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, cmd.Metadata)
+			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketHalted, payload.Timestamp)
 			return
 		}
 		if book.state == protocol.OrderBookStateSuspended {
-			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketSuspended, cmd.Metadata)
+			book.rejectInvalidPayload(payload.OrderID, payload.UserID, protocol.RejectReasonMarketSuspended, payload.Timestamp)
 			return
 		}
 
@@ -499,11 +562,29 @@ func (book *OrderBook) processQuery(ev *common.InputEvent) {
 	}
 }
 
-func (book *OrderBook) rejectInvalidPayload(orderID string, userID uint64, reason protocol.RejectReason, _ map[string]string) {
-	logsPtr := orderlog.AcquireLogSlice()
-	log := orderlog.NewRejectLog(book.seqID.Add(1), book.marketID, orderID, userID, reason, time.Now().UnixNano())
-	*logsPtr = append(*logsPtr, log)
+// publish rolls the event hash chain for every log and then publishes them.
+// MUST be the single choke point for all event publishing on the consumer
+// goroutine — never call book.publishTrader.Publish directly.
+func (book *OrderBook) publish(logsPtr *[]*orderlog.OrderBookLog) {
+	for _, l := range *logsPtr {
+		l.PrevHash = book.lastEventHash
+		l.Hash = orderlog.ChainHash(l.PrevHash, l)
+		book.lastEventHash = l.Hash
+	}
 	book.publishTrader.Publish(*logsPtr)
+}
+
+// EventChainHash returns the current event hash-chain head. Safe to call after
+// a barrier query has drained the book (happens-after via the barrier channel).
+func (book *OrderBook) EventChainHash() uint64 {
+	return book.lastEventHash
+}
+
+func (book *OrderBook) rejectInvalidPayload(orderID string, userID uint64, reason protocol.RejectReason, timestamp int64) {
+	logsPtr := orderlog.AcquireLogSlice()
+	log := orderlog.NewRejectLog(book.seqID.Add(1), book.marketID, orderID, userID, reason, timestamp)
+	*logsPtr = append(*logsPtr, log)
+	book.publish(logsPtr)
 	orderlog.ReleaseBookLog(log)
 	orderlog.ReleaseLogSlice(logsPtr)
 }
@@ -513,12 +594,12 @@ func (book *OrderBook) handlePlaceOrder(cmd *protocol.PlaceOrderCommand) {
 	// Parse strings to decimals
 	price, err := udecimal.Parse(cmd.Price)
 	if err != nil {
-		book.rejectInvalidPayload(cmd.OrderID, cmd.UserID, protocol.RejectReasonInvalidPayload, nil)
+		book.rejectInvalidPayload(cmd.OrderID, cmd.UserID, protocol.RejectReasonInvalidPayload, cmd.Timestamp)
 		return
 	}
 	size, err := udecimal.Parse(cmd.Size)
 	if err != nil {
-		book.rejectInvalidPayload(cmd.OrderID, cmd.UserID, protocol.RejectReasonInvalidPayload, nil)
+		book.rejectInvalidPayload(cmd.OrderID, cmd.UserID, protocol.RejectReasonInvalidPayload, cmd.Timestamp)
 		return
 	}
 
@@ -552,7 +633,7 @@ func (book *OrderBook) placeOrder(orderID string, side common.Side, price, size,
 		logsPtr := orderlog.AcquireLogSlice()
 		log := orderlog.NewRejectLog(book.seqID.Add(1), book.marketID, orderID, userID, protocol.RejectReasonDuplicateID, timestamp)
 		*logsPtr = append(*logsPtr, log)
-		book.publishTrader.Publish(*logsPtr)
+		book.publish(logsPtr)
 		orderlog.ReleaseBookLog(log)
 		orderlog.ReleaseLogSlice(logsPtr)
 		return
@@ -594,7 +675,7 @@ func (book *OrderBook) placeOrder(orderID string, side common.Side, price, size,
 
 	if logsPtr != nil {
 		if len(*logsPtr) > 0 {
-			book.publishTrader.Publish(*logsPtr)
+			book.publish(logsPtr)
 			for _, log := range *logsPtr {
 				orderlog.ReleaseBookLog(log)
 			}
@@ -610,7 +691,7 @@ func (book *OrderBook) amendOrder(orderID string, userID uint64, newPrice, newSi
 		logsPtr := orderlog.AcquireLogSlice()
 		log := orderlog.NewRejectLog(book.seqID.Add(1), book.marketID, orderID, userID, protocol.RejectReasonOrderNotFound, timestamp)
 		*logsPtr = append(*logsPtr, log)
-		book.publishTrader.Publish(*logsPtr)
+		book.publish(logsPtr)
 		orderlog.ReleaseBookLog(log)
 		orderlog.ReleaseLogSlice(logsPtr)
 		return
@@ -650,14 +731,14 @@ func (book *OrderBook) amendOrder(orderID string, userID uint64, newPrice, newSi
 		log := orderlog.NewAmendLog(book.seqID.Add(1), book.marketID, order.ID, order.UserID, order.Side, order.Price, newSize, oldPrice, oldTotalSize, order.Type, timestamp)
 		amendLogsPtr := orderlog.AcquireLogSlice()
 		*amendLogsPtr = append(*amendLogsPtr, log)
-		book.publishTrader.Publish(*amendLogsPtr)
+		book.publish(amendLogsPtr)
 		orderlog.ReleaseBookLog(log)
 		orderlog.ReleaseLogSlice(amendLogsPtr)
 
 		logsPtr := book.handleLimitOrder(order, timestamp)
 		if logsPtr != nil {
 			if len(*logsPtr) > 0 {
-				book.publishTrader.Publish(*logsPtr)
+				book.publish(logsPtr)
 				for _, log := range *logsPtr {
 					orderlog.ReleaseBookLog(log)
 				}
@@ -683,7 +764,7 @@ func (book *OrderBook) amendOrder(orderID string, userID uint64, newPrice, newSi
 		log := orderlog.NewAmendLog(book.seqID.Add(1), book.marketID, order.ID, order.UserID, order.Side, order.Price, newSize, oldPrice, oldTotalSize, order.Type, timestamp)
 		amendLogsPtr := orderlog.AcquireLogSlice()
 		*amendLogsPtr = append(*amendLogsPtr, log)
-		book.publishTrader.Publish(*amendLogsPtr)
+		book.publish(amendLogsPtr)
 		orderlog.ReleaseBookLog(log)
 		orderlog.ReleaseLogSlice(amendLogsPtr)
 	}
@@ -696,7 +777,7 @@ func (book *OrderBook) cancelOrder(orderID string, userID uint64, timestamp int6
 		logsPtr := orderlog.AcquireLogSlice()
 		log := orderlog.NewRejectLog(book.seqID.Add(1), book.marketID, orderID, userID, protocol.RejectReasonOrderNotFound, timestamp)
 		*logsPtr = append(*logsPtr, log)
-		book.publishTrader.Publish(*logsPtr)
+		book.publish(logsPtr)
 		orderlog.ReleaseBookLog(log)
 		orderlog.ReleaseLogSlice(logsPtr)
 		return
@@ -712,7 +793,7 @@ func (book *OrderBook) cancelOrder(orderID string, userID uint64, timestamp int6
 	totalSize := order.Size.Add(order.HiddenSize)
 	log := orderlog.NewCancelLog(book.seqID.Add(1), book.marketID, order.ID, order.UserID, order.Side, order.Price, totalSize, order.Type, timestamp)
 	*logsPtr = append(*logsPtr, log)
-	book.publishTrader.Publish(*logsPtr)
+	book.publish(logsPtr)
 
 	orderlog.ReleaseBookLog(log)
 	orderlog.ReleaseLogSlice(logsPtr)
@@ -761,20 +842,22 @@ func (book *OrderBook) TakeSnapshot() (*OrderBookSnapshot, error) {
 // createSnapshot internal logic to build the snapshot.
 func (book *OrderBook) createSnapshot() *OrderBookSnapshot {
 	return &OrderBookSnapshot{
-		MarketID:     book.marketID,
-		SeqID:        book.seqID.Load(),
-		LastCmdSeqID: book.lastCmdSeqID.Load(),
-		TradeID:      book.tradeID.Load(),
-		Bids:         book.bidQueue.toSnapshot(),
-		Asks:         book.askQueue.toSnapshot(),
-		State:        book.state,
-		MinLotSize:   book.lotSize,
+		MarketID:       book.marketID,
+		SeqID:          book.seqID.Load(),
+		LastCmdSeqID:   book.lastCmdSeqID.Load(),
+		TradeID:        book.tradeID.Load(),
+		EventChainHash: book.lastEventHash,
+		Bids:           book.bidQueue.toSnapshot(),
+		Asks:           book.askQueue.toSnapshot(),
+		State:          book.state,
+		MinLotSize:     book.lotSize,
 	}
 }
 
 // Restore restores the order book state from a snapshot.
 func (book *OrderBook) Restore(snap *OrderBookSnapshot) {
 	book.seqID.Store(snap.SeqID)
+	book.lastEventHash = snap.EventChainHash
 	// Check for nil decimal (zero value) in case of old snapshot or default
 	if snap.MinLotSize.IsZero() {
 		book.lotSize = DefaultLotSize
@@ -1102,7 +1185,7 @@ func (book *OrderBook) checkReplenish(order *common.Order, q *queue, logsPtr *[]
 func (book *OrderBook) handleSuspendMarket(cmd *protocol.SuspendMarketCommand) {
 	// If already Halted, cannot Suspend (Halted is terminal state for now)
 	if book.state == protocol.OrderBookStateHalted {
-		book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonMarketHalted, nil)
+		book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonMarketHalted, 0)
 		return
 	}
 	book.state = protocol.OrderBookStateSuspended
@@ -1113,7 +1196,7 @@ func (book *OrderBook) handleSuspendMarket(cmd *protocol.SuspendMarketCommand) {
 // handleResumeMarket updates the order book state to Running.
 func (book *OrderBook) handleResumeMarket(cmd *protocol.ResumeMarketCommand) {
 	if book.state == protocol.OrderBookStateHalted {
-		book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonMarketHalted, nil)
+		book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonMarketHalted, 0)
 		return
 	}
 	book.state = protocol.OrderBookStateRunning
@@ -1124,7 +1207,7 @@ func (book *OrderBook) handleUpdateConfig(cmd *protocol.UpdateConfigCommand) {
 	if cmd.MinLotSize != "" {
 		size, err := udecimal.Parse(cmd.MinLotSize)
 		if err != nil {
-			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, nil)
+			book.rejectInvalidPayload("unknown", 0, protocol.RejectReasonInvalidPayload, 0)
 			return
 		}
 		book.lotSize = size

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"log"
 	"os"
@@ -290,12 +291,36 @@ func (e *MatchingEngine) takeSnapshot() chan snapshotResult {
 	return ch
 }
 
-// TakeSnapshot captures a consistent snapshot of all order books and writes them to the specified directory.
-// It generates two files: `snapshot.bin` (binary data) and `metadata.json` (metadata).
-// Returns the metadata object or an error.
-func (e *MatchingEngine) TakeSnapshot(outputDir string) (*SnapshotMetadata, error) {
-	// Use a temporary directory for atomic writes
-	tmpDir := outputDir + ".tmp"
+// TakeSnapshot captures a consistent snapshot of all order books and writes it
+// as a new generation under baseDir.
+//
+// Snapshots rotate over two generations (snapshot.0/ and snapshot.1/). The new
+// generation is fully written and fsynced under snapshot.N.tmp/ before being
+// swapped in, and it always goes to the slot NOT holding the latest valid
+// snapshot — so a crash at any point leaves at least one complete generation
+// on disk.
+//
+// Each generation directory contains `snapshot.bin` (binary data) and
+// `metadata.json` (metadata). Returns the metadata object or an error.
+func (e *MatchingEngine) TakeSnapshot(baseDir string) (*SnapshotMetadata, error) {
+	if err := os.MkdirAll(baseDir, 0755); err != nil {
+		return nil, err
+	}
+
+	// Pick the next generation: the slot not holding the latest valid
+	// snapshot, so the other slot stays intact during the whole write.
+	latestGen, _, _, found := findLatestSnapshot(baseDir)
+	gen := 0
+	if found {
+		gen = (latestGen + 1) % snapshotGenerations
+	}
+
+	tmpDir := snapshotTmpDir(baseDir, gen)
+	finalDir := snapshotGenDir(baseDir, gen)
+	// Clean up half-written staging dirs on failure paths; after a successful
+	// rename tmpDir no longer exists and this is a no-op.
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
 	if err := os.RemoveAll(tmpDir); err != nil {
 		return nil, err
 	}
@@ -426,53 +451,56 @@ func (e *MatchingEngine) TakeSnapshot(outputDir string) (*SnapshotMetadata, erro
 		return nil, err
 	}
 
+	// Write metadata.json (fsync so the content survives power loss)
 	metaPath := filepath.Join(tmpDir, "metadata.json")
-	if err := os.WriteFile(metaPath, metaBytes, 0600); err != nil {
+	if err := writeFileSync(metaPath, metaBytes, 0600); err != nil {
 		return nil, err
 	}
 
-	// Atomic rename: remove old dir and rename temp to final (Issue 3)
-	if err := os.RemoveAll(outputDir); err != nil {
+	// fsync the staging dir so both file entries are durable before the swap
+	if err := fsyncDir(tmpDir); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmpDir, outputDir); err != nil {
+
+	// Swap in the new generation. The other generation stays intact the whole
+	// time, so a crash anywhere here still leaves one valid snapshot on disk.
+	if err := os.RemoveAll(finalDir); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpDir, finalDir); err != nil {
+		return nil, err
+	}
+
+	// fsync the base dir so the rename itself is durable
+	if err := fsyncDir(baseDir); err != nil {
 		return nil, err
 	}
 
 	return meta, nil
 }
 
-// RestoreFromSnapshot restores the entire matching engine state from a snapshot in the specified directory.
+// RestoreFromSnapshot restores the entire matching engine state from the latest
+// valid snapshot generation found in baseDir. All generations are scanned and
+// verified; the valid one with the largest GlobalLastCmdSeqID wins, so a
+// corrupted latest generation automatically falls back to the previous one.
 // Returns the metadata from the snapshot for MQ replay positioning.
-func (e *MatchingEngine) RestoreFromSnapshot(inputDir string) (*SnapshotMetadata, error) {
-	// 1. Read metadata.json
-	metaPath := filepath.Join(inputDir, "metadata.json")
-	metaBytes, err := os.ReadFile(metaPath)
-	if err != nil {
-		return nil, err
+func (e *MatchingEngine) RestoreFromSnapshot(baseDir string) (*SnapshotMetadata, error) {
+	// Drop staging dirs left behind by a crash in the middle of TakeSnapshot
+	cleanupStaleSnapshotTmp(baseDir)
+
+	// 1. Find the latest valid generation (metadata parsed, whole-file CRC verified)
+	_, genDir, meta, ok := findLatestSnapshot(baseDir)
+	if !ok {
+		return nil, errors.New("no valid snapshot found in " + baseDir)
 	}
 
-	var meta SnapshotMetadata
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		return nil, err
-	}
-
-	// 2. Open snapshot.bin
-	binPath := filepath.Join(inputDir, "snapshot.bin")
+	// 2. Open snapshot.bin (whole-file checksum already verified during selection)
+	binPath := filepath.Join(genDir, "snapshot.bin")
 	binFile, err := os.Open(binPath)
 	if err != nil {
 		return nil, err
 	}
 	defer binFile.Close()
-
-	// 2.5 Verify full file checksum
-	fileChecksum, err := calculateFileCRC32(binPath)
-	if err != nil {
-		return nil, err
-	}
-	if fileChecksum != meta.SnapshotChecksum {
-		return nil, errors.New("snapshot.bin checksum mismatch")
-	}
 
 	// 3. Read Footer Length (last 4 bytes)
 	footerLenBytes := make([]byte, 4)
@@ -535,22 +563,75 @@ func (e *MatchingEngine) RestoreFromSnapshot(inputDir string) (*SnapshotMetadata
 	}
 
 	// 6. 重放 WAL 日志（在恢复完所有 OrderBook 后，按市场分别重放）
+	//    遇到无法解码或无法入队的记录立即失败 —— 静默跳过会让订单簿处于
+	//    隐蔽的错误状态，比恢复失败更危险。
 	if e.walEngine != nil {
+		verifier, canVerifyChain := e.publishTrader.(interface {
+			LastEventHash(marketID string) (uint64, error)
+		})
+		// 事件落地端若是异步写盘（如 EventStore），链头比对前必须先排空其写盘队列
+		flusher, canFlush := e.publishTrader.(interface{ Flush() error })
+
 		var replayErr error
 		e.orderbooks.Range(func(_, value any) bool {
 			book := value.(*OrderBook)
+			var maxSeq uint64
 			// 每个市场的 SeqID 独立递增，从该市场快照后的位置继续重放
-			if err := e.walEngine.ReadLogs(book.marketID, book.LastCmdSeqID(), func(seqID uint64, value []byte) {
+			readErr := e.walEngine.ReadLogs(book.marketID, book.LastCmdSeqID(), func(seqID uint64, value []byte) {
+				if replayErr != nil {
+					return // 已失败：跳过后续记录，等 ReadLogs 迭代结束后返回
+				}
 				var cmd protocol.Command
 				if err := json.Unmarshal(value, &cmd); err != nil {
-					// 记录错误，考虑是否中断
+					replayErr = fmt.Errorf("replay %s seq %d: undecodable command: %w", book.marketID, seqID, err)
 					return
 				}
-				// 重放命令
-				_ = e.EnqueueCommand(&cmd)
-			}); err != nil {
-				replayErr = err
+				if err := book.ReplayCommand(&cmd); err != nil {
+					replayErr = fmt.Errorf("replay %s seq %d: enqueue failed: %w", book.marketID, seqID, err)
+					return
+				}
+				if seqID > maxSeq {
+					maxSeq = seqID
+				}
+			})
+			if replayErr == nil && readErr != nil {
+				replayErr = readErr
+			}
+			if replayErr != nil {
 				return false
+			}
+			// 屏障：等该 book 处理完所有已入队的重放命令，
+			// 保证 RestoreFromSnapshot 返回时状态已完全重建。
+			if err := book.barrier(); err != nil {
+				replayErr = fmt.Errorf("replay %s: %w", book.marketID, err)
+				return false
+			}
+			// 完整性断言：重放后 lastCmdSeqID 必须等于 WAL 中实际读到的最大
+			// seq——不等说明有命令被跳过（如 seq 空洞导致暂停丢弃），拒绝启动。
+			if maxSeq > 0 && book.LastCmdSeqID() != maxSeq {
+				replayErr = fmt.Errorf("replay %s: lastCmdSeqID %d != max replayed seq %d",
+					book.marketID, book.LastCmdSeqID(), maxSeq)
+				return false
+			}
+			// 链头比对：若下游存储实现了 LastEventHash（如 EventStore），
+			// 用库存链头校验 replay 滚出的链头——不等即事件流与原始运行不一致。
+			if canVerifyChain {
+				if canFlush {
+					if err := flusher.Flush(); err != nil {
+						replayErr = fmt.Errorf("replay %s: flush event store: %w", book.marketID, err)
+						return false
+					}
+				}
+				stored, err := verifier.LastEventHash(book.marketID)
+				if err != nil {
+					replayErr = fmt.Errorf("replay %s: read stored chain head: %w", book.marketID, err)
+					return false
+				}
+				if stored != 0 && stored != book.EventChainHash() {
+					replayErr = fmt.Errorf("replay %s: event chain hash mismatch: stored %d, replayed %d",
+						book.marketID, stored, book.EventChainHash())
+					return false
+				}
 			}
 			return true
 		})
@@ -558,7 +639,7 @@ func (e *MatchingEngine) RestoreFromSnapshot(inputDir string) (*SnapshotMetadata
 			return nil, replayErr
 		}
 	}
-	return &meta, nil
+	return meta, nil
 }
 
 // handleCreateMarket handles the creation of a new market.

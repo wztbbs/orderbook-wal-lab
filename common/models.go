@@ -90,6 +90,10 @@ type InputEvent struct {
 	// Cmd is the external command carrier.
 	Cmd *protocol.Command
 
+	// Replay marks the command as WAL replay: it is executed to rebuild state
+	// but must NOT be appended to the WAL again (the record is already durable).
+	Replay bool
+
 	// Internal Query fields (Read Path)
 	Query any // e.g. *protocol.GetDepthRequest
 	Resp  chan any
