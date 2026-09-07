@@ -1,27 +1,79 @@
 # orderbook-wal-lab
 
-一个 Go 实现的单节点、多市场限价订单簿撮合引擎，具备基于 RocksDB 的预写日志（WAL）提供持久化与崩溃恢复能力、落 SQLite 的订单簿事件日志（事实源），以及由事件流驱动的复式记账账户与清结算。
+这是一个在开源撮合引擎 [0x5487/matching-engine](https://github.com/0x5487/matching-engine) 基础上扩展的实验项目（lab），用 Go 实现单节点、多市场订单簿撮合。撮合核心来自上游；本项目主要新增可靠性与下游业务投影能力，重点验证：命令 WAL 持久化与崩溃恢复、事件日志、复式记账账户、事件驱动分析。
 
-这是一个实验性（lab）项目：撮合引擎功能完整，而 WAL 层的部分能力仍在建设中（见 [WAL 当前状态](#wal-当前状态)）。
+撮合逻辑覆盖了常见订单类型——核心是限价订单簿，并扩展支持市价单、IOC、FOK、Post-Only 与冰山单；但整体仍是 lab 项目：WAL、恢复、账户、分析等模块用于验证架构思路，尚未按生产系统标准收敛（见 [当前限制](#当前限制)）。
 
 核心特性：
 
-- **Disruptor 风格环形缓冲区**（按市场一个）——无锁 MPSC 生产者，每个订单簿单消费者协程。
-- **先落 WAL 再撮合**——每条命令先经 group commit 持久化，然后才参与撮合。
-- **热路径零分配**——订单/命令/日志使用 `sync.Pool`，价格档位使用基于 arena 的池化跳表。
-- **快照 + WAL 重放**——带 CRC32 校验的时间点快照，两代轮转（`snapshot.0/` / `snapshot.1/`，取最新有效代、自动回退），随后从快照记录的序列号继续重放 WAL。
-- 丰富的订单类型：限价、市价、IOC、FOK、Post-Only，以及冰山单。
-- **订单簿事件日志**——撮合事件流落进 SQLite `order_book_events` 表（带幂等键与哈希链）；它是事实源，任何"当前状态"都是可从事件重建的下游投影。
-- **复式记账账户与清结算**——独立 `accounts` 包：TCC 三态（网关预冻结 → 成交事件结算 → 撤单/拒单解冻）、价格改善即时退回、seq 缺口与哈希链 fail-stop、三层对账。
+- **先落 WAL 再撮合**——每条命令先经组提交（group commit）持久化到 RocksDB，然后才参与撮合。
+- **快照 + WAL 重放**——带 CRC32 校验的时间点快照，两代轮转取最新有效代；快照除订单簿状态外还记录 `LastCmdSeqID` 与事件链头 `EventChainHash`，用于恢复后校验重放一致性。
+- **撮合核心路径尽量减少分配**——订单/命令/日志使用 `sync.Pool`，价格档位使用池化跳表（这里的 arena 指项目内部实现的数组式对象池，不是 Go runtime 的 experimental arena）。
+- **订单簿事件日志**——将撮合事件持久化到 SQLite，形成可审计、可重放的事件日志，作为下游投影、账户与分析的事实源。
+- **复式记账账户与清结算**——独立 `accounts` 包：TCC 三态（网关预冻结 → 成交事件结算 → 撤单/拒单解冻）、seq 缺口与哈希链失败即停（fail-stop）、三层对账。
+- **归因分析 Agent**——独立 `analytics` 包：事件流沉淀分钟级统计与盘口快照，LLM 只提案执行计划，代码负责校验、执行与数字传递，详见 [docs/analytics-agent.md](docs/analytics-agent.md)。
+
+## 总架构
+
+```text
+  Client API          accounts                     ┌──────────────── MatchingEngine ────────────────┐
+ （PlaceOrder /     ┌───────────┐ 预冻结通过后转发  │  每个市场：独立环形缓冲区（RingBuffer）        │
+  CancelOrder / ──► │  Gateway  │ ───────────────► │  + 单消费者撮合协程，订单簿状态无锁            │
+  AmendOrder…）     │（预冻结资金）│                  │                                                │
+                    └───────────┘                  │   EnqueueCommand ──► RingBuffer ──► OnBatch    │
+                                                   └───────────────────┬──────────────────┬─────────┘
+                                                                       │                  │
+                                                        先持久化，后撮合 │                  │ 撮合产生的事件
+                                                                       ▼                  ▼
+                                                            WAL（RocksDB，组提交）     Relay（事件扇出管道）
+                                                            所有市场共享一个实例，       ├─► EventStore（SQLite 事件日志）
+                                                            按 marketID+seqID 分 keyspace ├─► accounts Stream ──► Ledger（结算/解冻）
+                                                                       ▲                 └─► analytics Stream ──► Aggregator ──► Agent
+                                                                       │
+                                                        恢复：加载最新有效快照 → 按市场重放 WAL（ReplayCommand）
+```
+
+要点：
+
+- **无锁 MPSC（多生产者、单消费者）环形缓冲区**：多个调用方可并发入队；每个市场只有一个消费者协程修改订单簿状态，因此簿内不需要任何锁。每个市场的全序由单消费者保证；跨市场没有全局定序器。
+- **环形缓冲区按市场隔离，WAL 全局共享**：每个市场有独立 RingBuffer 和撮合协程；所有市场共享一个 RocksDB WAL 实例，通过 `marketID + seqID` 复合 key 隔离 keyspace。
+- **热路径的界定**：本文中的"撮合热路径"指订单簿单消费者协程中的命令处理、撮合与事件生成，不包括 SQLite 下游的异步写入（事件日志、账户、分析都在热路径之外异步消费）。
+- **账户模块与清结算的边界**：账户模块负责余额、冻结与复式流水；清结算指根据成交/撤单/拒单事件，把冻结资金转为成交划转或释放。两者都在引擎之外，由事件流驱动。
+
+## 许可证与上游来源
+
+订单簿的核心代码（撮合逻辑与数据结构）复制自开源项目
+[0x5487/matching-engine](https://github.com/0x5487/matching-engine)：`matching/protocol/`、
+`matching/queue.go`、`matching/structure/pooled_skiplist.go` 等基本为原样拷贝（仅调整包路径与命名空间），
+`orderbook.go`、`disruptor.go` 是在其上的扩展。
+
+本项目在此之上新增：WAL 接线与崩溃恢复、快照与两代轮转、SQLite 事件日志与扇出管道、
+复式记账账户、分析投影与归因 Agent。
+
+**上游项目采用 GPL v3 协议。** 本项目包含其派生代码，整体分发需要遵守 GPL v3；
+若用于商业或闭源场景，请先评估许可证影响。
 
 ## 构建与测试
 
-```bash
-# grocksdb 需要 RocksDB C++ 库（macOS 上可用 `brew install rocksdb`）
-go build ./...
-go test ./matching/... ./persistence/...
+### 环境要求
 
-# 基准测试（撮合、WAL、LLRB 与跳表对比；在 `bench` build tag 之下）
+- Go 1.23+
+- **CGO 必须开启**（`grocksdb` 与 `mattn/go-sqlite3` 都是 CGO 绑定）
+- RocksDB C++ 库与 SQLite3 开发库
+  - macOS：`brew install rocksdb`（SQLite3 系统自带）
+  - Ubuntu/Debian：`sudo apt-get install librocksdb-dev libsnappy-dev zlib1g-dev libbz2-dev liblz4-dev libzstd-dev libsqlite3-dev`
+
+```bash
+go build ./...
+
+# 核心测试（撮合、WAL、账户）
+go test ./matching/... ./persistence/... ./accounts/...
+
+# 分析模块测试（默认使用脚本化 mock LLM，离线可跑，无需外部配置；
+# 真实 LLM 冒烟测试默认跳过，设 ANALYTICS_EVAL_LIVE=1 并配置 ANALYTICS_LLM_* 后启用）
+go test ./analytics/...
+
+# 基准测试（撮合、WAL、LLRB 与跳表对比；在 bench build tag 之下）
 go test -tags bench -bench=. -benchmem ./matching/...
 ```
 
@@ -29,161 +81,19 @@ go test -tags bench -bench=. -benchmem ./matching/...
 
 ```text
 orderbook-wal-lab/
-├── main.go                      # 演示入口：引擎 + WAL 接线、创建市场、优雅关闭
-├── go.mod / go.sum
-├── common/
-│   ├── models.go                # Order 结构体（侵入式链表指针、冰山字段）、InputEvent、
-│   │                            #   DepthChange、版本常量、HA 状态脚手架（未使用）
-│   ├── error.go                 # 哨兵错误：ErrWALShutdown、ErrWALTimeout、ErrShutdown 等
-│   └── logger.go                # 全局 slog JSON 日志器
-├── matching/
-│   ├── engine.go                # MatchingEngine：市场注册表（sync.Map）、命令路由、
-│   │                            #   PlaceOrder/AmendOrder/CancelOrder API、快照/恢复、Shutdown
-│   ├── enginemanager.go         # EngineManager 桩（占位）
-│   ├── disruptor.go             # 通用无锁 MPSC RingBuffer[T]：CAS Claim/Commit、
-│   │                            #   published[] 槽位可见性、单消费者循环、优雅排空
-│   ├── orderbook.go             # OrderBook actor：买/卖两侧队列、状态机、簿内 SeqID、
-│   │                            #   WAL 攒批、撮合处理器、冰山补单、快照
-│   ├── queue.go                 # 订单簿的一侧：跳表索引的价格档位，
-│   │                            #   每个价格一条 FIFO 双向订单链表
-│   ├── helper.go                # 从日志投影深度变化
-│   ├── snapshot.go              # 快照文件格式：分段、footer 布局、CRC32、代际轮转
-│   ├── protocol/
-│   │   ├── command.go           # 命令信封（MarketID/SeqID/Type/Payload）、命令类型
-│   │   ├── types.go             # Side、OrderType、LogType、RejectReason、深度/统计响应
-│   │   └── serializer.go        # Serializer 接口，基于 sonic 的 JSON 实现
-│   ├── structure/
-│   │   ├── pooled_skiplist.go   # 基于 arena 的池化跳表（订单簿使用的价格索引）
-│   │   └── llrb_tree.go         # 基于 arena 的 LLRB 树（基准测试对照，未接入）
-│   └── *_test.go                # 订单簿 / 冰山单 / 引擎的测试与基准
-├── orderlog/
-│   ├── log.go                   # PublishLog 接口、OrderBookLog 事件（open/match/cancel/...）、
-│   │                            #   对象池、事件构造函数
-│   ├── memory.go                # MemoryPublishLog 落地端（测试用）
-│   └── discard.go               # DiscardPublishLog 落地端（基准测试用）
-└── persistence/
-    ├── wal.go                   # WALEngine（RocksDB）：AppendBatch + group-commit 协程、
-    │                            #   WALRecord、重放辅助方法
-    └── event_store.go           # EventStore（SQLite）：实现 PublishLog，
-                                 #   把撮合事件追加进 order_book_events 事件日志
+├── main.go            # 演示入口（非生产启动器）：只展示引擎、WAL 与市场创建的基本接线；
+│                      #   完整恢复、下游启动顺序与生产化生命周期由宿主负责
+├── common/            # 共享模型（Order、InputEvent）、哨兵错误、全局日志
+├── matching/          # 撮合引擎：Disruptor 风格环形缓冲区、订单簿 actor、撮合、快照
+├── orderlog/          # 订单簿事件定义与扇出管道（Relay）
+├── persistence/       # 命令 WAL（RocksDB）与订单簿事件日志（SQLite）
+├── accounts/          # 复式记账账户与清结算：TCC、fail-stop 消费、三层对账
+└── analytics/         # 分析投影（分钟级统计、盘口快照）与归因 Agent
 ```
 
-账户与清结算（`accounts/`）：
-
-```text
-accounts/
-├── store.go                   # 账本 SQLite schema：ledger_entries 复式流水、
-│                              #   account_balances 余额投影、consumer_offsets 消费位点、
-│                              #   recon_reports 对账结果
-├── event.go                   # Event：账户域输入契约（集成事件）+
-│                              #   订单簿事件 → 账户事件的翻译函数
-├── stream.go                  # Stream：进程内事件流（channel 模拟 MQ，
-│                              #   单生产者单消费者，FIFO）
-├── relay.go                   # Relay：实现 PublishLog，管道编排——
-│                              #   事件先落库（EventStore），再翻译投递进 Stream
-├── ledger.go                  # Ledger：账户事件消费者（Confirm/Cancel），
-│                              #   seq 缺口 + 哈希链 fail-stop，Freeze（Try），Deposit
-├── gateway.go                 # Gateway：下单前的资金闸门，预冻结后转发引擎
-├── recon.go                   # 三层对账：journal 平衡 / 投影一致 / 偿付能力
-└── ledger_test.go             # 结算、幂等重放、断链停机、对账、引擎端到端测试
-```
-
-注：`matching/consumer.go` 和 `matching/skiplist.go` 只是注释桩；实际的消费者逻辑在 `OrderBook.OnBatch` 中，实际的跳表实现在 `matching/structure/pooled_skiplist.go` 中。
-
-依赖方向：
-
-```text
-main → matching → orderlog → common/protocol
-              ↘ persistence ↗
-accounts → orderlog（PublishLog/事件翻译）、common、matching/protocol（类型）
-```
-
-## 账户与清结算（accounts/）
-
-`accounts/` 是订单流之外的第二条业务线：**钱的正确性**。撮合的正确性是"状态可重建"，账户的正确性是"每一分钱有来有去"。整体按 TCC 语义组织，但跑在有序事件流上：
-
-```text
-Try:     下单网关（Gateway.PlaceOrder）在命令进引擎之前预冻结资金
-         买单冻结 quote（price*size），卖单冻结 base（size），市价买按 quote_size 冻结预算
-Confirm: 撮合产生的成交事件驱动结算——买方冻结按订单价释放，
-         成交价的金额转给卖方，价格改善部分立即退回可用
-Cancel:  撤单 / 拒单事件释放订单的剩余冻结（由流水聚合推导，不需要冻结单据表）
-```
-
-**事件怎么到达账户**：撮合引擎的事件落地端是 `Relay`（实现 `PublishLog`），它把每批事件先交给 `EventStore` 落库（事实源），再翻译成账户域的 `Event`（集成事件，账户侧不依赖撮合内部结构），投进进程内事件流 `Stream`（channel 模拟 MQ，单生产者单消费者 FIFO）；`Ledger.Run` 在独立协程上消费。序号与哈希链（`SeqID`/`PrevHash`/`Hash`）随事件原样继承，账户端的幂等、缺口与断链校验不受影响。
-
-```text
-撮合引擎 ──PublishLog──► Relay ──► EventStore（order_book_events，落库）
-                          └──► Stream（账户事件流）──► Ledger（结算/解冻）
-```
-
-**为什么撮合核心不动**：冻结在引擎之外的网关层做，结算由事件流驱动，replay 走 `ReplayCommand` 只重建订单簿、不产生账户副作用——账户侧靠幂等消费兜住重复事件。这正是"命令进 WAL、事件进流水"的边界。
-
-### 表设计
-
-| 表 | 角色 |
-|---|---|
-| `ledger_entries` | 复式记账流水（**唯一真相**）：每条分录含 journal_id、user/asset/子账户、带符号金额、biz_type、关联订单号、事件 seq；冻结就是 `available → frozen` 子账户间转账 |
-| `account_balances` | 余额投影（查询用，可从流水重算），含 `available` / `frozen` |
-| `consumer_offsets` | 事件消费位点（每市场 last_seq + last_hash）：幂等去重、缺口检测、哈希链锚点三合一 |
-| `recon_reports` | 对账结果 |
-
-### 对账（Reconcile）三层检查
-
-1. **journal 平衡**：每个 journal 按资产求和必须为 0——钱不生不灭；
-2. **投影一致**：`account_balances` 必须等于 `ledger_entries` 的重算汇总；
-3. **偿付能力**：任何账户不允许负余额（系统 faucet 账户除外）。
-
-消费端纪律与撮合侧同构：`consumer_offsets` 做 seq 连续性检查（缺口即 fail-stop 停机）、哈希链逐事件校验（断链即停机）；已知局限是引擎侧的暂停/停止类拒单不携带订单条款，对应冻结会留到对账时发现——这是有意取舍，由第 2 层对账兜底。
-
-## 订单簿
-
-> **出处说明**：订单簿的核心代码（撮合逻辑与数据结构）复制自开源项目
-> [0x5487/matching-engine](https://github.com/0x5487/matching-engine)。
-> 其中 `matching/protocol/`、`matching/structure/pooled_skiplist.go`、`matching/queue.go`
-> 基本为原样拷贝（仅调整包路径与命名空间）；`orderbook.go`、`disruptor.go` 是在其上的扩展。
-> 本项目在此基础上新增的部分：WAL 攒批与崩溃恢复、快照与两代轮转、SQLite 事件日志、账户与清结算。
-> 注意：上游项目采用 **GPL v3** 协议，复制/衍生代码需遵守该协议约束。
-
-### 数据结构
-
-订单簿的顶层结构非常简单：`OrderBook` 就是**两个队列**——`bidQueue`（买方）和
-`askQueue`（卖方）（`orderbook.go:75`）。其余数据结构都是围绕这两个队列衍生的。
-
-每个队列（`queue.go`）内部是同一批订单的**三份索引**，各管一件事：
-
-```text
-queue（买单降序 / 卖单升序）
-│
-├── orderedPrices  PooledSkiplist   价格排序：跳表，O(log N) 定位最优价
-│                                   买降序、卖升序 → 两边都取 Min() 即最优价
-│
-├── priceList      map[price]*priceUnit   O(1) 按价格定位档位
-│                   └── priceUnit：该价位的订单 FIFO 双向链表（head/tail）
-│                       + totalSize（档位总量）+ count（档位订单数）
-│
-└── orders         map[orderID]*Order     O(1) 按订单 ID 定位，支撑撤单/改单
-```
-
-- **价位内 FIFO**：同一价格的订单按到达时间排成双向链表，`priceUnit.head` 即该价位
-  时间优先的队首；订单节点的 `Next/Prev` 是侵入式指针，配合 `sync.Pool`，热路径不为链表节点分配内存。
-- **撮合方向**：撮合循环反复"查看对手方队列的 `Min()` 价位 → 弹出该价位队首订单"，
-  这正是跳表 + 双向链表组合要优化的两个操作。
-- **衍生读法**：`depth()` = 迭代跳表 + `priceList` 查档位汇总；FOK 流动性预扫描 =
-  `priceIterator` 顺跳表逐档累加；快照 = 迭代跳表 + 遍历每档链表。
-
-### 撮合逻辑
-
-撮合按"一个订单类型一个 handler"组织，分派是两层 switch：
-
-1. **按命令类型**（`executeCommand`）：PlaceOrder / CancelOrder / AmendOrder + 三个管理命令
-   （Suspend / Resume / UpdateConfig），负责反序列化、市场状态检查后转给具体处理函数。
-2. **按订单类型**（`placeOrder`）：Limit / Market / IOC / FOK / PostOnly 各一个 handler。
-
-五个 handler 共享同一套撮合原语（队列操作、成交日志、冰山补单），结构都是三段式，
-差别只在"剩余量政策"：前置检查（FOK 先算总量够不够、PostOnly 先查会不会立即成交）→
-撮合循环（顺对手盘最优档往下吃）→ 剩余处理（Limit 挂簿；IOC/Market 剩余作废；
-FOK 全成或全不碰；PostOnly 只挂不吃）。冰山单的显隐切换是横切逻辑，挂在 Limit 系路径上。
+文件级说明见 [docs/architecture.md](docs/architecture.md)；各模块详细设计见
+[docs/orderbook.md](docs/orderbook.md)、[docs/wal.md](docs/wal.md)、
+[docs/accounts.md](docs/accounts.md)、[docs/analytics-agent.md](docs/analytics-agent.md)。
 
 ## 订单簿处理流程
 
@@ -205,12 +115,11 @@ EnqueueCommand ──RingBuffer.Claim/Commit──► RingBuffer[InputEvent]（�
                                             OrderBook.OnBatch
                                                     │
                                                     ├─ 1. SeqID 守卫（prepareCommand）：
-                                                    │      分配 cmd.SeqID，
-                                                    │      出现空洞 → 暂停市场，重复命令丢弃
+                                                    │      分配 cmd.SeqID；
+                                                    │      重复命令丢弃，出现空洞暂停市场
                                                     │
-                                                    ├─ 2. WAL AppendBatch + group commit
-                                                    │      （见下文 WAL 流程）——在撮合之前；
-                                                    │      整批必须先 durable
+                                                    ├─ 2. WAL AppendBatch + 组提交
+                                                    │      ——在撮合之前；整批必须先 durable
                                                     │
                                                     ├─ 3. executeCommand（按序）：
                                                     │      状态检查（Running/Suspended/Halted）
@@ -224,134 +133,148 @@ EnqueueCommand ──RingBuffer.Claim/Commit──► RingBuffer[InputEvent]（�
                                                     │
                                                     └─ 5. 通过 PublishLog 发布
                                                            []*OrderBookLog（落地端：
-                                                           EventStore 拷贝后异步落 SQLite，
+                                                           EventStore 拷贝后异步写 SQLite，
                                                            Memory/Discard 用于测试与基准）
 ```
 
-值得了解的细节：
+补充说明：
 
-- **并发模型**：生产者是任意协程，通过 CAS 竞争环形槽位；订单簿的全部状态由每个市场唯一的消费者协程持有，因此簿内不需要任何锁。每个市场的全序由单消费者保证；跨市场没有全局定序器。
-- **读写串行化**：`Depth`、`GetStats` 和 `TakeSnapshot` 作为查询事件进入同一个环形缓冲区，并通过响应通道应答，从而获得一致视图。
-- **订单类型**：限价、市价（含按计价金额买入）、IOC、FOK（两阶段流动性预扫描）、Post-Only（会立即成交则拒绝），以及冰山单（主动吃单时是完整数量；挂账时才拆分为可见/隐藏部分；补单会失去队列优先级）。
+- **SeqID 守卫的适用场景**：正常运行中 SeqID 由单消费者协程分配，理论上不会出现空洞；空洞检查主要用于防御恢复重放、数据损坏或错误注入场景。
+- **管理命令**：Suspend / Resume / UpdateConfig 与普通订单命令一样进入环形缓冲区、分配 SeqID 并写 WAL，恢复时随重放重建市场状态。例外是 CreateMarket——它由引擎同步处理、不写 WAL（见 [当前限制](#当前限制)）。
 - **订单簿状态机**：`Running` / `Suspended`（下单/改单被拒绝，撤单允许）/ `Halted`（全部拒绝）。WAL 失败会暂停市场。
-- **关闭**：`MatchingEngine.Shutdown(ctx)` 拒绝新命令并并行排空每个订单簿的环形缓冲区；消费者退出前会把剩余事件全部处理完。
+- **关闭**：`MatchingEngine.Shutdown(ctx)` 拒绝新命令并并行排空每个订单簿的环形缓冲区；消费者退出前会把剩余事件全部处理完。注意 Shutdown 只保证撮合输入排空与 WAL durable，**下游的 EventStore / Stream 需要单独 Flush/Close**，确保异步写盘队列排空。
 
-## 事件日志（SQLite）
+### 屏障语义
 
-`persistence/event_store.go` 把撮合引擎的事件流持久化为 SQLite 事件日志。`EventStore` 实现 `PublishLog` 接口，离开撮合引擎的事件最终落进 **`order_book_events` 表**——每一次状态变迁（new/match/cancel/amend/reject）一行，带序列号、双方订单 ID、拒绝原因和链式哈希。
+`Depth` / `GetStats` / `TakeSnapshot` 查询也作为事件进入同一个环形缓冲区，因此它们天然排在此前入队的所有命令之后；查询被应答时，代表此前命令已经全部 durable 且撮合完成——读到的是一致视图。恢复流程也利用这一点确认重放已排空。
 
-落库是**异步**的：`Publish` 在发布边界把每条事件拷成独立的 `eventRecord`（池化的 log 对象随即回收，拷贝同时就是"内部事件 → 存储记录"的翻译层），经 channel 交给独立写盘协程，攒批后单事务写入（满 1000 条或 2ms 先到先刷）。撮合热路径因此只付一次拷贝 + 一次 channel 发送。异步之所以安全，是因为事件是**派生流**：crash 丢掉的尾部会由 WAL replay 原样重生成，幂等键自动兜住重叠区。
+### 提交语义（调用方必读）
 
-顺序依据是 `(symbol, seq_id)` 而不是自增 `id`：`seq_id` 在簿的单线程消费协程里分配、严格递增，哈希链是第二重保证；channel FIFO + 单生产者 + 单写盘协程使插入顺序天然与 `seq_id` 一致，但 `id` 只是实现细节，不作为契约。
+- `PlaceOrder` 等 API 返回 **nil 只代表命令已进入内存队列**，不代表已 WAL 提交或撮合成功；业务方必须通过事件流确认最终结果（accepted / rejected / matched）。
+- 崩溃前已入队但尚未 WAL 提交的命令可能丢失，必须由客户端重试。**建议以 orderID 作为业务幂等键**：重试时保持相同订单 ID，通过订单事件判断是否已被接受/拒绝/成交，避免重复下单。
+- 如果 WAL 提交失败，市场会被暂停，受影响的命令被丢弃且**不保证产生拒单事件**；调用方需要通过 API 错误、市场状态查询与超时重试策略处理。
 
-定位：这张表是订单簿域的**事实源**（source of truth）。订单当前状态、账户余额这类"现在是什么"的数据都属于下游投影——可以由事件流推导、随时重建，因此本仓库不再保存订单状态表；需要查询能力的下游（如订单服务）应当消费事件流、维护自己的读模型。
+## WAL 与崩溃恢复
 
-### 幂等消费与事件哈希链
+只有**一条写入路径**：所有命令经 `WALEngine.AppendBatch` 提交，由组提交协程统一刷盘。
 
-崩溃恢复时 replay 会**重新发布**事件流，因此下游消费必须幂等。这里用两个机制保证：
-
-- **唯一键去重**：`order_book_events` 上有 `UNIQUE(symbol, seq_id)`——`seq_id` 是每市场严格递增的事件序号。replay 重发的事件撞键即跳过：事件日志不双写。
-- **哈希链比对**：每条事件携带 `PrevHash` / `Hash`，规则为 `Hash = FNV1a(PrevHash, 语义内容)`，`PrevHash` 是同市场上一条事件的 `Hash`（创世为 0）。撞键去重时顺手比对库存 hash 与新事件 hash，不等则计为分歧（`EventStore.MismatchCount`）；任何少发/多发/乱序/内容漂移都会断链。`CreatedAt` 等 wall-clock 字段刻意不参与哈希——哈希输入只含确定性语义字段，保证 replay 产出与原始运行逐字节一致。所有事件发布都经过 `OrderBook.publish` 这个唯一收口滚链。
-
-## WAL 流程
-
-WAL 位于 `persistence/wal.go`。只有**一条写入路径**：所有生产者——包括每个订单簿的消费者协程——都经由 `WALEngine.AppendBatch` 和基于 channel 的 group committer 写入。
-
-### 并发管理与流水线
-
-```mermaid
-flowchart TD
-    subgraph Producers["生产者协程（任意数量）"]
-        OB["OrderBook 消费者<br/>（热路径，按市场）"]
-        FL["Flush()<br/>强制刷盘"]
-    end
-
-    subgraph Engine["WALEngine"]
-        BC["batchChan<br/>chan *WriteTask（容量 100000）"]
-        STOP["stopChan（由 Close 关闭）"]
-
-        subgraph GC["Group Committer 协程（单个）"]
-            SEL{"select"}
-            GATHER["攒批：<br/>最多 MaxBatchSize = 1000 条<br/>或 MaxFlushDelay = 1 ms"]
-            RB["grocksdb.WriteBatch<br/>+ pendingTasks"]
-            WRITE["db.Write(wo, batch)<br/>wo.Sync = false"]
-            FLUSH["db.FlushWAL(true)"]
-            ACK["结果扇出：<br/>每个批次任务一个 Done channel"]
-        end
-    end
-
-    DB[("RocksDB<br/>手动 WAL flush<br/>WALBytesPerSync = 64KB")]
-
-    OB -->|"AppendBatch([]WALRecord)<br/>阻塞到 durable，<br/>入队超时 100 ms"| BC
-    FL -->|"isFlush 任务"| BC
-
-    BC --> SEL
-    STOP -->|"Close()：close(stopChan)"| SEL
-    SEL -->|"收到批次任务"| GATHER
-    GATHER --> RB
-    SEL -->|"stopChan 关闭：<br/>排空剩余任务，最后一次刷盘，退出"| RB
-    RB --> WRITE --> FLUSH --> ACK
-    WRITE --> DB
-    FLUSH --> DB
-
-    ACK -->|"每批次一个 err"| OB
+```text
+订单簿消费者（每市场）                Group Committer（单协程）
+        │                                    │
+        ├─ AppendBatch([]WALRecord) ──► batchChan ──► 攒批（≤1000 条 或 ≤1ms）
+        │   （阻塞到 durable）                     │
+        │                                          ▼
+        │                              db.Write（Sync=false）
+        │                              → FlushWAL(true)（fsync）
+        │                                          │
+        ◄──── 每批次一个 err（ACK） ◄───────────────┘
+             ACK 只在 FlushWAL(true) 成功后返回
 ```
 
-### 工作原理
+**持久化契约**：
 
-1. **热路径（统一）**：订单簿消费者从自己的环形缓冲区排空一批命令，序列化为 `[]WALRecord`，调用 `AppendBatch`——它会阻塞到 group committer 把整批 fsync 完成。之后命令才按序参与撮合。这让"先落 WAL 再撮合"严格成立：一条命令在 durable 之前绝不会被撮合。查询事件充当屏障——挂起的命令会先落盘并执行完，查询才被应答，因此读到的始终是一致视图。
+- 一条命令只有在 `AppendBatch` 返回 nil（即组提交完成）后才被视为已提交；撮合引擎绝不在 WAL 提交前修改订单簿内存状态。
+- `WALBytesPerSync = 64KB` 只是 RocksDB 的后台周期性同步优化，**不作为提交确认依据**；提交确认以组提交中显式 `FlushWAL(true)` 返回为准。
+- 崩溃重启后，所有已提交命令恰好生效一次：加载最新快照，然后从快照记录的 `LastCmdSeqID` 之后重放 WAL（`ReplayCommand` 入口，不重写 WAL）。
 
-   **Key 格式**：WAL key 是 `(marketID, seqID)` 复合 key——`[2 字节大端 marketID 长度][marketID 字节][8 字节大端 seqID]`。由于 SeqID 是按订单簿而非全局分配的，市场前缀让每个市场在共享的 RocksDB 实例内拥有自己有序的 keyspace，避免跨市场 key 冲突。
+**恢复流程**：
 
-2. **基于 channel 的 group committer**：`WALEngine.startGroupCommitter` 运行单个协程排空 `batchChan`（容量 100,000）：
+```text
+启动
+  │
+  ▼
+加载最新有效快照（CRC 校验失败则自动回退上一代）
+  │
+  ▼
+对每个市场：读取 seq > 快照 LastCmdSeqID 的 WAL 记录
+  │
+  ▼
+ReplayCommand 重放（不写 WAL；屏障查询确认重放排空）
+  │
+  ▼
+Flush EventStore → 比对 lastCmdSeqID 与事件链头（EventChainHash）
+  │
+  ├─ 一致 ──► 启动成功
+  └─ 不一致 ──► fail-stop，拒绝带着错误状态上线
+```
 
-   - 任务粒度是一次 `AppendBatch` 调用（一组记录），每个任务带一个 `Done` channel——按批次确认，而不是按记录确认。
-   - 攒批：批次首条任务到达后，committer 持续收集，直到 **MaxBatchSize = 1000 条**或 **MaxFlushDelay = 1 ms** 先到为准。
-   - 一次刷盘 = `db.Write`（`Sync=false`）+ `db.FlushWAL(true)`，然后结果扇出到所有等待的 `Done` channel。一批要么全部落盘，要么全部失败（单个 `WriteBatch`，单次刷盘）。
-   - `Flush()` 入队一个标记任务，强制刷出所有挂起批次并等待完成——供测试和优雅关闭使用。
-   - 背压：channel 满时生产者 100 ms 后超时（`ErrWALTimeout`）。
-   - 刷盘统计（次数、平均/最小/最大耗时、每次刷盘的命令数）记录在 `WALFlushStats` 中。
+关于重放的精确语义：`ReplayCommand` 不重写 WAL；它会重建订单簿并**重新发布事件**。账户和分析下游会收到重复事件，必须依靠 seq/哈希链幂等消费来避免重复副作用。
 
-3. **RocksDB 配置**：手动 WAL flush 模式，`WALBytesPerSync = 64KB`（RocksDB 每写满 64KB 主动 sync 一次 WAL 文件），单个日志文件最大 256MB，保留 2 个日志文件，单次写入不 fsync——持久性来自显式的 group-commit 刷盘。
+组提交细节、RocksDB 配置、恢复的两道硬校验、crash 注入恢复测试，见 [docs/wal.md](docs/wal.md)。
 
-4. **关闭**：`MatchingEngine.Shutdown` 先排空每个订单簿的环形缓冲区——由于 `AppendBatch` 阻塞到 durable，此时所有已撮合命令都已落盘。`Close()` 随后关闭 `stopChan`；committer 排空所有剩余任务，执行最后一次刷盘后退出。关闭流程通过 `WaitGroup` 等待 committer 结束，然后才关闭 DB。
+## 事件日志与下游投影
 
-5. **恢复**：`ReadLogs(marketID, lastProcessedSeq, handler)`、`ReadRange(marketID, start, end)` 和 `LastOffset(marketID)` 支持按市场重放，通过对各市场 keyspace 的前缀定界迭代实现。`RestoreFromSnapshot` 之后，引擎对每个恢复的订单簿分别重放：该市场 `SeqID > book.LastCmdSeqID()` 的记录经由专用的 `ReplayCommand` 入口重新进入——**重放只重建状态，不再写 WAL**（记录本已 durable，重写只会产生重复），而 `prepareCommand` 的 SeqID 顺序检查在重放时照常生效（重复丢弃、空洞暂停市场）。重放遇到第一条无法解码或无法路由的记录会立即失败（绝不静默跳过），且 `RestoreFromSnapshot` 只有在每个恢复的订单簿都处理完各自的重放命令后才返回——每个簿通过其环形缓冲区上的一次按序屏障查询来排空。
+`persistence/event_store.go` 把撮合事件流持久化为 SQLite 事件日志（`order_book_events` 表，每一次状态变迁一行，带序列号与链式哈希）。事实源按域分层，互不越界：
 
-   重放结束后还有两道硬校验，任一不过即拒绝启动：**完整性断言** `lastCmdSeqID == WAL 中实际读到的最大 seq`（兜住"有命令被跳过"，如 seq 空洞）；**链头比对**——若事件落地端实现了 `LastEventHash`（`EventStore` 即如此），先 `Flush` 排空其异步写盘队列，再比对库存事件链头与 replay 滚出的链头，不等说明事件流与原始运行不一致。快照中的 `EventChainHash` 字段是 replay 滚链的锚点。
+- **命令 WAL**：命令侧恢复源，用于重建撮合状态；
+- **`order_book_events`**：订单簿事件事实源，用于下游投影、审计、账户和分析；
+- 订单域的查询状态（盘口、订单状态）可由订单簿事件投影得到；账户域中 `ledger_entries` 是账户事实源，`account_balances` 是由流水派生的余额投影，不由订单簿事件表充当余额真相；
+- **订单簿内存状态的崩溃恢复以快照 + 命令 WAL 为准**，不从 SQLite 事件日志恢复。
 
-### Crash 注入恢复测试
+落库是**异步**的：`Relay` 先调用 `EventStore.Publish` 把每条事件拷贝成独立记录、并入 SQLite 写入队列（**这不等于 SQLite 事务已提交**），随后再投递各下游接收器（Sink）；写盘协程攒批后单事务写入。异步之所以安全，是因为事件是派生流：崩溃丢掉的尾部会由 WAL 重放重新发布，幂等键 `UNIQUE(symbol, seq_id)` 兜住重叠区，哈希链检测内容漂移。
 
-`matching/crash_recovery_test.go` 在随机化之前先回答了一个更根本的问题：恢复正确性取决于 **crash 点与快照的相对位置、事件形态覆盖、重复 replay 的幂等**，与订单数量无关。因此 harness 用一条覆盖全部事件形态的固定脚本（11 条命令 → 14 条事件：挂单 / 部分成交 / IOC 剩余拒单 / 撤单 / 改单重挂 / maker 价成交 / 市价按预算），在多个 crash/快照组合下运行，并与无 crash 的 reference 运行对比最终状态：
+顺序保证以市场为界：单个市场内事件由订单簿单消费者按 SeqID 发布，同市场顺序稳定；**跨市场不承诺全局顺序**，查询与校验应以 `(symbol, seq_id)` 为准。
 
-- **对比面**：订单簿深度（按值渲染）、`lastCmdSeqID`、事件日志逐行内容、事件哈希链头；
-- **场景矩阵**：空快照+中途 crash（全量 replay）、快照+尾部 replay、crash 紧挨快照（尾部为空）、中段快照+crash；
-- **幂等验证**：每个场景收尾再纯恢复一次——事件不重复（唯一键去重）、链头原地不变、`MismatchCount` 为 0。
+哈希链规则为 `Hash = FNV1a(PrevHash, 语义内容)`。它用于检测重放一致性与意外数据漂移，**不用于密码学安全、防篡改或外部审计签名**。
 
-实现手段：命令逐条下发 + 屏障查询（`GetStats` 与命令共享环形缓冲区，查询返回即此前命令全部 durable 且撮合完毕），crash 在命令边界模拟。进程内无法真杀进程，但 `AppendBatch` 先于撮合提交，命令边界上的停止与崩溃在数据面上等价——真实崩溃额外丢失的只是尚未提交 WAL 的命令，那部分本就由客户端重试兜底（见持久化契约）。
+## 账户与清结算（accounts/）
 
-### WAL 当前状态
+`accounts/` 是订单流之外的第二条业务线：**钱的正确性**。账户模块负责余额、冻结与复式流水；清结算指根据成交/撤单/拒单事件，把冻结资金转为成交划转或释放。整体按 TCC 语义组织，但跑在有序事件流上：
 
-WAL 层**尚未完成**——README 描述的是当前状态，本节会随演进更新。
+```text
+Try:     下单网关（Gateway.PlaceOrder）在命令进引擎之前预冻结资金
+         买单冻结 quote（price*size），卖单冻结 base（size），市价买按 quote_size 冻结预算
+Confirm: 撮合产生的成交事件驱动结算——买方冻结按订单价释放，
+         成交价的金额转给卖方，价格改善部分立即退回可用
+         （例：买单按 100 冻结，实际以 maker 价 98 成交，
+              则 98 支付给卖方，差额 2 从 frozen 退回 available）
+Cancel:  撤单 / 拒单事件释放订单的剩余冻结（由流水聚合推导，不需要冻结单据表）
+```
 
-已知缺口：
+消费端纪律与撮合侧同构：`consumer_offsets` 按市场维护 `last_seq + last_hash`，做幂等去重、缺口检测与哈希链校验。注意 **fail-stop 是全局粒度**：任一市场发现缺口或断链，整个 Ledger 停止消费（不做单市场隔离）；halt 状态不持久化，重启进程即运维介入路径。
 
-- `WALEngine.Close()` 不是幂等的（调用两次会 panic）；引擎关闭不会自动 flush/close WAL——调用方必须显式执行（`main.go` 展示了预期顺序：`engine.Shutdown` → `walEngine.Close()`）。
-- `RingBuffer.SupportRecover()` 是未实现的桩；`EngineManager` 和 `common/models.go` 中的 HA 脚手架是占位代码。
+表设计、三层对账与已知取舍见 [docs/accounts.md](docs/accounts.md)。
 
-## 持久化契约
+## 分析与归因 Agent（analytics/）
 
-- 一条命令只有在 WAL `AppendBatch` 返回 nil（即 group commit——`db.Write` + `FlushWAL(true)`——已完成）后才被视为已提交。
-- 撮合引擎绝不在 WAL 提交前修改内存中的订单簿状态：`executeCommand` 严格在包含该命令的批次 durable 之后运行。
-- 如果 `AppendBatch` 返回错误或超时，市场会被暂停，受影响的命令被丢弃。
-- 进程崩溃重启后，所有已提交命令恰好生效一次：恢复流程加载最新快照，然后从快照记录的 `LastCmdSeqID` 开始重放各市场的 WAL；重放的命令保留原始 SeqID 并走专用的 `ReplayCommand` 入口——只重建状态、不再写 WAL，且重复命令会被 `prepareCommand` 的 SeqID 守卫丢弃。注意这要求宿主在启动时调用 `RestoreFromSnapshot`——演示用的 `main.go` 还没有接线。
-- 重放产生的事件可以被安全地重复发布：下游 `EventStore` 按 `(symbol, seq_id)` 唯一键幂等消费，并用事件哈希链校验内容与原始运行一致；链头不一致或 seq 不连续都会让恢复直接失败，而不是带着错误状态上线。
-- 崩溃前已入队但尚未 WAL 提交的命令可能丢失，必须由客户端重试。公开 API（`PlaceOrder`/`AmendOrder`/`CancelOrder`）在入队后即返回，而不是在提交后返回，因此客户端必须使用幂等的订单 ID 重试。
+`analytics/` 是事件流的第二条下游（与账户平级）：
+
+- **输入**：与账户同源——`Relay` 扇出的订单簿事件流；
+- **输出**：分钟级统计表、盘口质量快照（影子表，可从事件日志重建），以及一个自然语言归因 Agent 的回答；
+- **可靠性约束**：Aggregator 消费做幂等/缺口/哈希链校验，失败即停；Agent 侧 LLM 只提案执行计划，代码负责静态校验、执行与数字传递，结论数字必须可追溯到查询结果。
+
+定位、数据链路、执行计划与校验、评测体系的完整说明见 [docs/analytics-agent.md](docs/analytics-agent.md)。
+
+## 术语表
+
+| 术语 | 含义 |
+|---|---|
+| 命令 WAL（Command WAL） | 命令侧恢复源：崩溃后重建撮合状态的依据 |
+| 事件日志（Event log） | `order_book_events`：订单簿事件事实源，供下游投影与审计 |
+| 投影（Projection） | 由事件流推导、可随时重建的读模型（如统计表、盘口快照） |
+| 复式流水（Ledger entries） | 账户域事实源：所有余额变化的唯一真相 |
+| 组提交（Group commit） | 多批命令合并为一次 fsync 的 WAL 刷盘机制 |
+| 哈希链（Hash chain） | 事件逐条链接的一致性校验（FNV1a，非密码学用途） |
+| 失败即停（Fail-stop） | 检测到 seq 缺口或哈希断链后拒绝继续运行，而不是带病工作 |
+| 下游接收器（Sink） | `Relay` 扇出的事件投递目标（账户流、分析流等） |
+| 屏障（Barrier） | 查询事件与命令共享同一队列，查询返回即此前命令全部完成 |
+
+## 当前限制
+
+本项目是 lab，以下缺口是有意保留或尚未收敛的，**均非生产可接受状态**：
+
+- **CreateMarket 不写 WAL**：它由引擎同步处理（不进环形缓冲区、不分配 SeqID）。上次快照之后新建的市场在崩溃后不会被恢复，其 WAL 记录也无法路由——恢复会直接失败。Suspend/Resume/UpdateConfig 无此问题。
+- **部分拒单导致冻结泄漏**：引擎侧的暂停/停止类拒单不携带原始订单条款，账户侧无法立即精确解冻，只能由对账（第 2 层）发现并人工/补偿处理。
+- **恢复接线缺失**：`main.go` 只是演示入口，未调用 `RestoreFromSnapshot`；生产化生命周期（恢复 → 下游 flush → 上线）需宿主负责。
+- **WAL 关闭不幂等**：`WALEngine.Close()` 调用两次会 panic；引擎关闭不会自动关闭 WAL，调用方必须显式执行（`engine.Shutdown` → `walEngine.Close()`）。
+- **EventStore 异步落盘需显式收尾**：引擎 Shutdown 不保证 SQLite 事件全部落盘，下游需要单独 `Flush`/`Close`。
+- **占位代码**：`RingBuffer.SupportRecover()` 是未实现的桩；`EngineManager` 与 `common/models.go` 中的 HA 脚手架、`matching/consumer.go`、`matching/skiplist.go` 均为占位/注释桩。
+- **分析 Agent 无服务入口**：目前只能在测试中被构造，暂无 HTTP/CLI 接口。
 
 ## 依赖
 
-- [grocksdb](https://github.com/linxGnu/grocksdb) — RocksDB 绑定（需要 RocksDB C++ 库）
+- [grocksdb](https://github.com/linxGnu/grocksdb) — RocksDB 绑定（CGO，需要 RocksDB C++ 库）
 - [udecimal](https://github.com/govalues/udecimal) — 定点十进制数，用于价格和数量
 - [sonic](https://github.com/bytedance/sonic) — JSON 序列化
 - [testify](https://github.com/stretchr/testify) — 测试
-- SQLite（`github.com/mattn/go-sqlite3`）— 事件日志与账户账本的存储
+- SQLite（`github.com/mattn/go-sqlite3`，CGO）— 事件日志与账户账本的存储
