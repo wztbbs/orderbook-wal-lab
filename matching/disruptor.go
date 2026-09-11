@@ -183,13 +183,14 @@ func (rb *RingBuffer[T]) consumerLoop() {
 			}
 
 			batch = append(batch, &rb.buffer[index])
-
-			// Update consumer sequence
-			rb.consumerSequence.Store(nextConsumerSeq)
 			nextConsumerSeq++
 		}
 
 		rb.handler.OnBatch(batch)
+		// 槽位在 OnBatch 返回后才算消费完毕，此时才推进 consumerSequence。
+		// 若在出队时提前推进，Claim 会误判空间充足并覆盖本批尚未处理的槽位
+		// （生产者高速灌入如 WAL replay 时会丢命令，表现为 SeqID 空洞）。
+		rb.consumerSequence.Store(nextConsumerSeq - 1)
 	}
 }
 
@@ -208,12 +209,11 @@ func (rb *RingBuffer[T]) processRemainingEvents(nextConsumerSeq int64, batch []*
 			}
 
 			batch = append(batch, &rb.buffer[index])
-
-			rb.consumerSequence.Store(nextConsumerSeq)
 			nextConsumerSeq++
 		}
 
 		rb.handler.OnBatch(batch)
+		rb.consumerSequence.Store(nextConsumerSeq - 1)
 	}
 }
 
