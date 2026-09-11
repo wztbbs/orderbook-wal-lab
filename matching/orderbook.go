@@ -52,6 +52,16 @@ var DefaultLotSize = udecimal.MustFromInt64(1, 8) // 0.00000001
 // OrderBookOption configures an OrderBook.
 type OrderBookOption func(*OrderBook)
 
+// WithCommandObserver installs optional synchronous instrumentation. It runs
+// after a durable command has finished execution (including business rejects),
+// never for dropped commands or failed WAL writes. The callback must be fast,
+// must not retain/mutate cmd, and must not call blocking OrderBook APIs.
+// Normal service instances leave this nil; benchmarks use it to measure actual
+// completion instead of treating successful enqueue as completed matching.
+func WithCommandObserver(observer func(*protocol.Command)) OrderBookOption {
+	return func(book *OrderBook) { book.commandObserver = observer }
+}
+
 // WithLotSize sets the minimum trade unit for the order book.
 // When a Market order's calculated match size is less than this value,
 // the order will be rejected with remaining funds returned.
@@ -93,7 +103,8 @@ type OrderBook struct {
 	pendingRecords  []persistence.WALRecord // 与 pendingCommands 一一对应的 WAL 记录
 
 	// SeqID 顺序控制（单线程保证严格递增）
-	nextSeqID uint64 // 下一个分配的 SeqID
+	nextSeqID       uint64 // 下一个分配的 SeqID
+	commandObserver func(*protocol.Command)
 }
 
 // parseMarketID parses marketID like "BTC-USDT" into base and quote assets
@@ -367,6 +378,9 @@ func (book *OrderBook) replayCommand(cmd *protocol.Command) {
 	if book.prepareCommand(cmd) {
 		book.executeCommand(cmd)
 		book.lastCmdSeqID.Store(cmd.SeqID)
+		if book.commandObserver != nil {
+			book.commandObserver(cmd)
+		}
 	}
 }
 
@@ -433,6 +447,9 @@ func (book *OrderBook) flushPendingCommands() {
 	for _, cmd := range book.pendingCommands {
 		book.executeCommand(cmd)
 		book.lastCmdSeqID.Store(cmd.SeqID)
+		if book.commandObserver != nil {
+			book.commandObserver(cmd)
+		}
 	}
 
 	book.pendingCommands = book.pendingCommands[:0]

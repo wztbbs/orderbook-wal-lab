@@ -1,3 +1,6 @@
 .idea/
 note.txt
 data/
+/bin/
+/bench-data/
+/bench-results/
